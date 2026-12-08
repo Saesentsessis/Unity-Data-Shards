@@ -26,15 +26,20 @@ namespace Saesentsessis.Persistence.Core
 	/// <remarks>
 	/// The payload arena is a borrowed view, not a buffer the layout can extend, and
 	/// <see cref="IStorage.WriteAsync"/> takes one contiguous array — so a layout that has to
-	/// prefix bytes onto the payload copies it into a buffer of its own. Single-file packing pays
-	/// that once for the whole payload; multi-file pays it per shard file, but only ever holds one
-	/// blob at a time. Neither is copy-free; the difference is peak memory, not total bytes moved.
+	/// prefix bytes onto shard data asks for that room up front, through
+	/// <see cref="HeaderReservation"/> and <see cref="BlobReservation"/>, and the shards are
+	/// serialized straight into their final position. Both built-in layouts write without copying
+	/// the payload: single-file fills the reserved head and hands storage the arena itself,
+	/// multi-file writes each blob's checksum into the gap ahead of it and hands storage a view.
+	/// A layout that reserves nothing and still needs a prefix has to copy into a buffer of its own.
 	/// </remarks>
 	public interface ISaveLayout : IDisposable
 	{
 		/// <summary>
 		/// If true, SaveManager must provide blobs for ALL shards on every save
-		/// (single-file packing). If false, only dirty shard blobs are passed.
+		/// (single-file packing). If false, it passes the blobs of dirty shards, plus those of clean
+		/// shards the layout does not report through <see cref="IIncrementalSaveLayout"/> — which is
+		/// every shard when the layout does not implement that interface.
 		/// </summary>
 		/// <remarks>
 		/// Returning false takes on an obligation: every envelope record whose blob is not in this
@@ -92,13 +97,19 @@ namespace Saesentsessis.Persistence.Core
 		TaskType WriteAsync(string slot, SaveEnvelope envelope, NativeArray<byte> payload,
 			NativeArray<ShardBlobRange> ranges, CancellationToken cancellation = default);
 
-		/// <summary>Reads and returns the envelope, payload arena and blob ranges. Caller owns the result.</summary>
+		/// <summary>
+		/// Reads and returns the envelope, payload arena and blob ranges. Caller owns the result.
+		/// </summary>
 		SaveLayoutTask ReadAsync(string slot, Allocator allocator, CancellationToken cancellation = default);
 
-		/// <summary>Returns true if a save exists for the given slot.</summary>
+		/// <summary>
+		/// Returns true if a save exists for the given slot.
+		/// </summary>
 		BoolTask ExistsAsync(string slot, CancellationToken cancellation = default);
 
-		/// <summary>Removes all persisted data for the slot (envelope and shard blobs).</summary>
+		/// <summary>
+		/// Removes all persisted data for the slot (envelope and shard blobs).
+		/// </summary>
 		TaskType DeleteAsync(string slot, CancellationToken cancellation = default);
 	}
 }

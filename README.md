@@ -537,7 +537,7 @@ one entry, with `KeyCount` and `TotalBytes` covering the whole slot.
 > nonsensical timestamp: `WrittenUtc` never throws, and `HasTimestamp` is false when the stored
 > value is not a date a `DateTime` can hold.
 
-**Concurrency.** A browser needs no wiring to be safe against a concurrent save. Serialisation
+**Concurrency.** A browser needs no wiring to be safe against a concurrent save. Serialization
 happens one layer down, inside the storage, keyed by the resource itself — see
 [Threading Contracts](#3-ownership--threading-contracts) — so it holds even when the writer is a
 different storage instance in the same process, which is exactly what the Save Viewer is.
@@ -919,7 +919,7 @@ your own code, which the define governs. Two *processes* over one directory rema
 `TransformStorage`'s ping-pong buffers are all single-operation by design, so overlapping
 `SaveAsync`/`LoadAsync`/`DeleteAsync` calls on the *same* slot are a contract violation. Different
 slots may run concurrently. What happens when the contract is broken depends on the build:
-`ENABLE_PERSISTENCE_SAFE_CONCURRENCY` serialises the callers with a real per-slot mutex (and does
+`ENABLE_PERSISTENCE_SAFE_CONCURRENCY` serializes the callers with a real per-slot mutex (and does
 the same for `FileStorage`'s tmp/bak write sequence per key); otherwise the overlap costs nothing at
 runtime, and under `ENABLE_PERSISTENCE_INTEGRITY_CHECKS` it throws immediately so the mistake
 surfaces during development rather than as corruption later. Concurrency between two *processes*
@@ -1060,7 +1060,7 @@ Rough sketches, not commitments — anything here may change shape or not ship a
 - [ ] **Layout-driven serialization.** Invert the manager/layout relationship so a layout pulls one
   shard at a time instead of being handed a full arena. This is what would bring
   `MultiFileSaveLayout` from 47× its theoretical floor down to it — see
-  [docs/performance-assesment.md](../../../docs/performance-assesment.md).
+  [docs/performance-assesment.md](docs/performance-assesment.md).
 - [ ] **Import pipeline without a hard `SaveManager` dependency.** The pipeline should take objects
   and emit ready shards; persisting them through `SaveManager` becomes an optional final step.
 

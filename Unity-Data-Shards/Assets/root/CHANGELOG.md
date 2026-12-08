@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Documentation
+
+- **Corrected:** the `ISaveLayout` and `IManagedSaveLayout` API docs still described the payload copy that 0.6.0 removed, and said a layout that is not a full snapshot receives only dirty shards. It receives dirty shards plus the clean ones it does not report through `IIncrementalSaveLayout`.
+- The repository README's link to `docs/performance-assesment.md` pointed outside the repository.
+
 ## [0.6.0] - 2026-08-03
 
 A pipeline pass that removes every payload copy the package was making for its own convenience.

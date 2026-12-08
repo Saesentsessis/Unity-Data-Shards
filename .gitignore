@@ -1,2 +1,3 @@
-# Claude
-.claude
+# Claude: local notes stay private; project skills are shared (Claude Code only discovers them in .claude/skills/)
+/.claude/*
+!/.claude/skills/
