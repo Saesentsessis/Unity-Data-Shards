@@ -43,6 +43,14 @@ namespace Saesentsessis.Persistence
 		// pipeline. Serialising per slot is the fix; SlotGate documents what each build pays.
 		private readonly SlotGate _slotGate = new();
 
+		// Disposal is deferred while anything is in flight: an operation that has started keeps
+		// reading the cached envelope, the slot's range buffer and the layout until it returns, so
+		// releasing them from Dispose would pull them out from under it. Three ints, touched with
+		// Interlocked: operations may finish on any thread.
+		private int _operationsInFlight;
+		private int _isDisposed;
+		private int _isReleased;
+
 		public SaveManager(ISerializer serializer, ISaveLayout layout, MigrationRegistry migrations = null)
 		{
 			_pipeline = new UnmanagedPipeline(serializer, layout);
@@ -73,15 +81,26 @@ namespace Saesentsessis.Persistence
 
 			var count = shards.Count;
 
-			// Capture the blob set synchronously, before any await or thread hop.
+			// Counted only once nothing above can throw: an operation that enters must reach the
+			// finally below, or the count never returns to zero and a later Dispose releases nothing.
+			EnterOperation();
+
+			// The bit array that receives the blob set, allocated before the gate; the set itself is
+			// captured inside it, synchronously, before the pipeline hops to the thread pool.
 			// An empty shard set skips the scan and the bit array entirely.
 			var snapshot = count > 0 ? new NativeBitArray(count, Allocator.Persistent) : default;
 			var envelope = default(SaveEnvelope);
 			var releaseEnvelope = false;
 
+			// Entering can fail — a cancelled wait, or the overlap detector refusing a second
+			// operation — and a gate that was never entered must not be exited: that would release
+			// the hold of whichever operation does own the slot.
+			var entered = false;
+
 			try
 			{
 				await _slotGate.EnterAsync(slot, cancellation);
+				entered = true;
 
 				// Inside the gate: the layout's view of what it holds is only stable while nothing
 				// else is committing to this slot.
@@ -106,35 +125,52 @@ namespace Saesentsessis.Persistence
 				if (releaseEnvelope)
 					ReleaseEnvelope(envelope);
 
-				_slotGate.Exit(slot);
+				if (entered)
+					_slotGate.Exit(slot);
+
+				// Last: everything this save borrowed from the manager has been handed back.
+				LeaveOperation();
 			}
 		}
 
 		public async LoadResultTask LoadAsync(string slot, CancellationToken cancellation = default)
 		{
 			EnsureSlotIsValid(slot);
-
-			await _slotGate.EnterAsync(slot, cancellation);
+			EnterOperation();
 
 			try
 			{
-				var shards = await _pipeline.LoadAsync(slot, _migrations, cancellation);
+				await _slotGate.EnterAsync(slot, cancellation);
 
-				for (var i = shards.Length - 1; i >= 0; i--)
-					shards[i].ClearDirty();
+				try
+				{
+					var shards = await _pipeline.LoadAsync(slot, _migrations, cancellation);
 
-				return shards;
+					for (var i = shards.Length - 1; i >= 0; i--)
+						shards[i].ClearDirty();
+
+					return shards;
+				}
+				finally
+				{
+					_slotGate.Exit(slot);
+				}
 			}
 			finally
 			{
-				_slotGate.Exit(slot);
+				LeaveOperation();
 			}
 		}
 
 		public BoolTask ExistsAsync(string slot, CancellationToken cancellation = default)
 		{
 			EnsureSlotIsValid(slot);
-			
+
+			// Checked, not counted: an existence query borrows nothing from the manager, so there is
+			// nothing a concurrent Dispose could take away from it. Counting it would cost an async
+			// state machine on a call that is otherwise a plain forward.
+			ThrowIfDisposed();
+
 			return _pipeline.ExistsAsync(slot, cancellation);
 		}
 
@@ -145,19 +181,28 @@ namespace Saesentsessis.Persistence
 			// async, unlike the other delegating members: the cache eviction below and the pipeline
 			// delete have to sit inside one gated section, or a save running concurrently can
 			// repopulate the cache for a slot that is being deleted.
-			await _slotGate.EnterAsync(slot, cancellation);
+			EnterOperation();
 
 			try
 			{
-				// The slot's persisted state is gone; drop its cached envelope with it.
-				if (_envelopeCache.Remove(slot, out var stale))
-					ReleaseEnvelope(stale.Envelope);
+				await _slotGate.EnterAsync(slot, cancellation);
 
-				await _pipeline.DeleteAsync(slot, cancellation);
+				try
+				{
+					// The slot's persisted state is gone; drop its cached envelope with it.
+					if (_envelopeCache.Remove(slot, out var stale))
+						ReleaseEnvelope(stale.Envelope);
+
+					await _pipeline.DeleteAsync(slot, cancellation);
+				}
+				finally
+				{
+					_slotGate.Exit(slot);
+				}
 			}
 			finally
 			{
-				_slotGate.Exit(slot);
+				LeaveOperation();
 			}
 		}
 
@@ -867,8 +912,109 @@ namespace Saesentsessis.Persistence
 			}
 		}
 
+		/// <summary>
+		/// Releases the manager and the whole chain under it (layout, storage, transforms).
+		/// </summary>
+		/// <remarks>
+		/// <para>
+		/// Safe to call while saves, loads or deletes are still running, which is what happens when
+		/// play mode stops or a scene unloads mid-save. Those operations run to completion on the
+		/// resources they started with, and the release happens when the last of them returns. That
+		/// release runs on the main thread (storages may call main-thread-only Unity APIs, such as
+		/// <c>PlayerPrefs.Save</c>), and an exception from it is logged rather than thrown, since it
+		/// would otherwise surface from an operation that succeeded.
+		/// </para>
+		/// <para>
+		/// With nothing in flight the release happens here, on the calling thread, and an exception
+		/// from it reaches the caller.
+		/// </para>
+		/// <para>
+		/// After this call every new operation throws <see cref="ObjectDisposedException"/>. Calling
+		/// it again does nothing.
+		/// </para>
+		/// </remarks>
 		public void Dispose()
 		{
+			if (Interlocked.Exchange(ref _isDisposed, 1) != 0)
+				return;
+
+			if (Volatile.Read(ref _operationsInFlight) == 0)
+				ReleaseResources();
+		}
+
+		// Counts first and checks second, so it cannot slip between Dispose's two steps: either
+		// Dispose sees this operation and leaves the release to it, or this sees the flag and
+		// backs out without having touched anything.
+		private void EnterOperation()
+		{
+			Interlocked.Increment(ref _operationsInFlight);
+
+			if (Volatile.Read(ref _isDisposed) == 0)
+				return;
+
+			LeaveOperation();
+			throw new ObjectDisposedException(nameof(SaveManager));
+		}
+
+		private void LeaveOperation()
+		{
+			if (Interlocked.Decrement(ref _operationsInFlight) == 0 && Volatile.Read(ref _isDisposed) != 0)
+				ReleaseDeferred();
+		}
+
+		// The release a Dispose left to the last operation. That operation may finish on a pool
+		// thread (a caller that started it off the main thread keeps it there), while the chain's
+		// Dispose may touch main-thread-only Unity APIs, so the release hops first. It runs from
+		// the operation's finally, so a failure is logged: thrown, it would turn a completed
+		// operation into a failed one.
+		private void ReleaseDeferred()
+		{
+			if (PersistenceTask.IsMainThread)
+			{
+				ReleaseAndLog();
+				return;
+			}
+
+#if PERSISTENCE_HAS_UNITASK
+			Cysharp.Threading.Tasks.UniTaskExtensions.Forget(ReleaseOnMainThreadAsync());
+#else
+			// Never faults: the hop takes no token and ReleaseAndLog catches.
+			_ = ReleaseOnMainThreadAsync();
+#endif
+		}
+
+		private async TaskType ReleaseOnMainThreadAsync()
+		{
+			await PersistenceTask.SwitchToMainThread();
+			ReleaseAndLog();
+		}
+
+		private void ReleaseAndLog()
+		{
+			try
+			{
+				ReleaseResources();
+			}
+			catch (Exception exception)
+			{
+				UnityEngine.Debug.LogException(exception);
+			}
+		}
+
+		// Never [Conditional]: a call on a disposed manager is caller input on a public entry point.
+		private void ThrowIfDisposed()
+		{
+			if (Volatile.Read(ref _isDisposed) != 0)
+				throw new ObjectDisposedException(nameof(SaveManager));
+		}
+
+		// Reached from Dispose or from the last operation to leave, possibly both at once on
+		// different threads: the exchange lets exactly one of them through.
+		private void ReleaseResources()
+		{
+			if (Interlocked.Exchange(ref _isReleased, 1) != 0)
+				return;
+
 			foreach (var entry in _envelopeCache.Values)
 				ReleaseEnvelope(entry.Envelope);
 

@@ -18,7 +18,7 @@
         "cloud",
         "webgl"
     ],
-    "version": "0.6.0",
+    "version": "0.7.0",
     "unity": "2022.3",
     "description": "Performance-first save-system abstraction: GUID-identified data shards flowing through a zero-copy arena pipeline into pluggable serializers, layouts, and storage backends. Incremental saves, xxHash3-checksummed envelopes, blob-level schema migrations, a reversible compression/encryption transform chain, and slot listing for load-game screens.",
     "dependencies": {

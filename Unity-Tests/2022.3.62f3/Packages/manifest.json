@@ -41,6 +41,9 @@
       "scopes": [
         "com.cysharp.unitask"
       ]
-    }
+    }
+  ],
+  "testables": [
+    "com.saesentsessis.unity-data-shards"
   ]
 }

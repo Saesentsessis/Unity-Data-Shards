@@ -310,7 +310,7 @@ namespace Saesentsessis.Persistence.Editor.Attributes
 			return cached;
 		}
 
-		private static SubclassCandidate[] GetCandidates(Type baseType)
+		internal static SubclassCandidate[] GetCandidates(Type baseType)
 		{
 			if (CandidatesByBaseType.TryGetValue(baseType, out var cached))
 				return cached;
@@ -335,7 +335,7 @@ namespace Saesentsessis.Persistence.Editor.Attributes
 			return cached;
 		}
 
-		private static bool IsSelectable(Type type)
+		internal static bool IsSelectable(Type type)
 		{
 			// SerializeReference stores class instances only — no structs, no abstract or open
 			// generic types, and Unity refuses to serialize a type without [Serializable].

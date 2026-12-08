@@ -10,23 +10,26 @@ using UnityEngine.Pool;
 using TaskType = Cysharp.Threading.Tasks.UniTask;
 using ExceptionTask = Cysharp.Threading.Tasks.UniTask<System.Exception>;
 using ImportResultTask = Cysharp.Threading.Tasks.UniTask<Saesentsessis.Persistence.Import.ImportResult>;
+using ShardStoreTask = Cysharp.Threading.Tasks.UniTask<Saesentsessis.Persistence.ShardStore>;
 #else
 using TaskType = System.Threading.Tasks.Task;
 using ExceptionTask = System.Threading.Tasks.Task<System.Exception>;
 using ImportResultTask = System.Threading.Tasks.Task<Saesentsessis.Persistence.Import.ImportResult>;
+using ShardStoreTask = System.Threading.Tasks.Task<Saesentsessis.Persistence.ShardStore>;
 #endif
 
 namespace Saesentsessis.Persistence.Import
 {
 	/// <summary>
-	/// One-shot adoption of foreign save data into the shard model. Foreign data has no envelope,
+	/// One-shot conversion of foreign save data into the shard model. Foreign data has no envelope,
 	/// type table or checksum, so it cannot enter the load-time migration chain — this runs BEFORE
-	/// the load pipeline and commits a single normal save, after which the slot loads like any
-	/// other.
+	/// the load pipeline and produces ordinary shards.
 	/// <para>
-	/// Deliberately separate from <see cref="SaveManager"/>: it holds per-run state (importers,
-	/// payloads, options) and is meant to be built, run once and discarded, while the manager is
-	/// long-lived. Build one with <see cref="ShardImportPipelineBuilder"/>.
+	/// The pipeline itself knows nothing about saving: <see cref="ImportAsync(CancellationToken)"/>
+	/// runs the importers and returns the shards as a <see cref="ShardStore"/>, and what happens to
+	/// them next is the caller's choice. Committing them to a slot is an optional last step, offered
+	/// by <see cref="ImportAsync(SaveManager, string, bool, CancellationToken)"/>. Build a pipeline
+	/// with <see cref="ShardImportPipelineBuilder"/>.
 	/// </para>
 	/// <para>
 	/// The legacy source is NEVER read, moved or deleted by this type — the caller loads it and
@@ -35,32 +38,49 @@ namespace Saesentsessis.Persistence.Import
 	/// </summary>
 	public sealed class ShardImportPipeline
 	{
-		private readonly SaveManager _manager;
 		private readonly IImportStep[] _background;
 		private readonly IImportStep[] _sync;
 		private readonly ImportOptions _options;
 
-		internal ShardImportPipeline(SaveManager manager, IImportStep[] background, IImportStep[] sync, ImportOptions options)
+		internal ShardImportPipeline(IImportStep[] background, IImportStep[] sync, ImportOptions options)
 		{
-			_manager = manager;
 			_background = background;
 			_sync = sync;
 			_options = options;
 		}
 
 		/// <summary>
-		/// Runs every importer and commits the produced shards to <paramref name="slot"/>.
-		/// Background-capable importers are all scheduled onto the thread pool first; the
-		/// main-thread importers then run concurrently with them, and both groups are joined
-		/// before the save. If the slot already holds a save and
-		/// <see cref="ImportOptions.Overwrite"/> is false, nothing runs.
+		/// Runs every importer and returns the produced shards. Nothing is saved.
 		/// </summary>
-		public async ImportResultTask RunAsync(string slot, CancellationToken cancellation = default)
+		/// <remarks>
+		/// <para>
+		/// Background-capable importers are all scheduled onto the thread pool first; the
+		/// main-thread importers then run concurrently with them, and both groups are joined before
+		/// the store is built. Main-thread importers always run on the main thread, whichever
+		/// thread this was called from, and the run completes there: a caller awaiting from the main
+		/// thread continues on it. (A caller awaiting from another thread resumes wherever its own
+		/// await puts it — with <c>Task</c> that is a pool thread.)
+		/// </para>
+		/// <para>
+		/// The caller owns the returned store. Shard ids must be unique across all importers: a
+		/// duplicate throws <see cref="ArgumentException"/> naming the importer and payload. When the
+		/// run fails, every shard already produced that implements <see cref="IDisposable"/> is
+		/// disposed before the exception surfaces.
+		/// </para>
+		/// <para>
+		/// A pipeline may be run more than once; each run converts the same payloads again and
+		/// returns a new store.
+		/// </para>
+		/// </remarks>
+		public async ShardStoreTask ImportAsync(CancellationToken cancellation = default)
 		{
 			cancellation.ThrowIfCancellationRequested();
 
-			if (_options.Overwrite == false && await _manager.ExistsAsync(slot, cancellation))
-				return ImportResult.Skipped();
+			// Main-thread importers exist because their mapping touches UnityEngine.Object state, and
+			// the pooled lists below are not thread-safe. A caller on a pool thread must not drag
+			// either off the main thread.
+			if (PersistenceTask.IsMainThread == false)
+				await PersistenceTask.SwitchToMainThread(cancellation);
 
 			// Sync steps share one sink (they run sequentially on this thread); only the genuinely
 			// concurrent background steps need private buffers. All are pooled and returned below.
@@ -83,18 +103,25 @@ namespace Saesentsessis.Persistence.Import
 				var syncError = RunSync(syncSink, syncBoundaries, syncStarts);
 				var joinError = await JoinAsync(pending);
 
-				Rethrow(syncError, joinError);
-
-				// The package avoids SynchronizationContext by design, so the post-join
-				// continuation can land on a pool thread; SaveAsync must start on the main thread.
+				// The join can resume on a pool thread (always with UniTask's WhenAll over pool
+				// work; with Task whenever no SynchronizationContext was captured). Hop back before
+				// anything else — failure included — so the cleanup below touches the pools on the
+				// main thread and the store is built there.
+				// Not cancellable: a cancelled hop would leave that cleanup on the pool thread.
 				if (PersistenceTask.IsMainThread == false)
-					await PersistenceTask.SwitchToMainThread(cancellation);
+					await PersistenceTask.SwitchToMainThread();
 
-				var store = Drain(syncSink, backgroundSinks, syncBoundaries, syncStarts, backgroundBoundaries);
+				Rethrow(syncError, joinError);
+				cancellation.ThrowIfCancellationRequested();
 
-				await _manager.SaveAsync(slot, store, cancellation);
-
-				return ImportResult.Committed(store);
+				return Drain(syncSink, backgroundSinks, syncBoundaries, syncStarts, backgroundBoundaries);
+			}
+			catch
+			{
+				// The store never reaches the caller, so nobody else can release what the importers
+				// already built. Both groups are joined by now, so the sinks are quiescent.
+				DisposeProduced(syncSink, backgroundSinks);
+				throw;
 			}
 			finally
 			{
@@ -109,6 +136,80 @@ namespace Saesentsessis.Persistence.Import
 							ListPool<IDataShard>.Release(backgroundSinks[i]);
 				}
 			}
+		}
+
+		/// <summary>
+		/// Runs every importer and commits the produced shards to <paramref name="slot"/> through
+		/// <paramref name="manager"/>: the run-once adoption step, safe to call on every startup.
+		/// </summary>
+		/// <param name="manager">The manager that owns the slot.</param>
+		/// <param name="slot">Slot to commit to.</param>
+		/// <param name="overwrite">
+		/// When false (the default) an existing save in the slot makes the call a no-op that runs no
+		/// importer and returns <see cref="ImportStatus.SkippedExistingSave"/>. Pass true to
+		/// deliberately re-import over it. This never affects the legacy source.
+		/// </param>
+		/// <param name="cancellation">Cancels the conversion or the save.</param>
+		/// <remarks>
+		/// Equivalent to checking <see cref="SaveManager.ExistsAsync"/>, calling
+		/// <see cref="ImportAsync(CancellationToken)"/> and passing the store to
+		/// <see cref="SaveManager.SaveAsync"/>, all on the main thread whichever thread this was
+		/// called from. If the save fails, the store is disposed before the exception surfaces.
+		/// </remarks>
+		public async ImportResultTask ImportAsync(SaveManager manager, string slot, bool overwrite = false,
+			CancellationToken cancellation = default)
+		{
+			// Never [Conditional]: caller input on a public entry point. Checked before anything runs,
+			// so a bad slot cannot cost a full conversion first when overwrite skips the exists check.
+			if (manager == null)
+				throw new ArgumentNullException(nameof(manager));
+
+			if (string.IsNullOrEmpty(slot))
+				throw new ArgumentNullException(nameof(slot));
+
+			cancellation.ThrowIfCancellationRequested();
+
+			// SaveManager calls must start on the main thread. Hopping once here is enough: from
+			// the main thread every await below captures Unity's context and resumes on it, whereas
+			// a caller that stayed on a pool thread would get the conversion's result back on one.
+			if (PersistenceTask.IsMainThread == false)
+				await PersistenceTask.SwitchToMainThread(cancellation);
+
+			if (overwrite == false && await manager.ExistsAsync(slot, cancellation))
+				return ImportResult.Skipped();
+
+			var store = await ImportAsync(cancellation);
+
+			try
+			{
+				await manager.SaveAsync(slot, store, cancellation);
+			}
+			catch
+			{
+				store.Dispose();
+				throw;
+			}
+
+			return ImportResult.Committed(store);
+		}
+
+		private static void DisposeProduced(List<IDataShard> syncSink, List<IDataShard>[] backgroundSinks)
+		{
+			DisposeAll(syncSink);
+
+			if (backgroundSinks == null)
+				return;
+
+			for (var i = 0; i < backgroundSinks.Length; i++)
+				if (backgroundSinks[i] != null)
+					DisposeAll(backgroundSinks[i]);
+		}
+
+		private static void DisposeAll(List<IDataShard> shards)
+		{
+			for (var i = 0; i < shards.Count; i++)
+				if (shards[i] is IDisposable disposable)
+					disposable.Dispose();
 		}
 
 		private static int[][] RentBoundaries(IImportStep[] steps)

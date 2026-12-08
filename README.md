@@ -280,8 +280,8 @@ var manager = new SaveManagerBuilder()
 
 Schema migrations only apply to data that already has a save envelope. Adopting a save written
 *before* this package — a plain `PlayerData` blob, a PlayerPrefs string, an ad-hoc JSON file —
-goes through a separate one-shot import pipeline that runs **before** the load path and commits
-a single normal save. Afterward the slot loads like any other.
+goes through a separate one-shot import pipeline that runs **before** the load path and turns the
+legacy data into ordinary shards. Commit them as a normal save and the slot loads like any other.
 
 You load the legacy data yourself; the package never parses a foreign format:
 
@@ -300,13 +300,15 @@ public sealed class InventoryImporter : IShardImporter<LegacySave>
 
 var legacy = JsonUtility.FromJson<LegacySave>(File.ReadAllText(oldPath)); // your call, your format
 
-var result = await new ShardImportPipelineBuilder(manager)
+var pipeline = new ShardImportPipelineBuilder()
     .AddImporter(new InventoryImporter())   // importers and data are registered separately
     .AddImporter(new StatsImporter())       // several importers may share one legacy type
     .AddData(legacy)
     .AddDataRange(legacyEnemies)            // many payloads of one type share a single step
-    .Build()                                // pairs them by type; throws if a payload has none
-    .RunAsync("slot0");
+    .Build();                               // pairs them by type; throws if a payload has none
+
+// Convert and commit in one call. manager.ImportAsync(pipeline, "slot0") is the same call.
+var result = await pipeline.ImportAsync(manager, "slot0");
 
 if (result.Status == ImportStatus.SkippedExistingSave)
     store = await manager.LoadAsStoreAsync("slot0"); // already adopted on an earlier run
@@ -314,14 +316,27 @@ else
     store = result.Store;                            // fresh import, ready to use
 ```
 
-- **Run-once by default.** If the slot already holds a save the run is a no-op
-  (`SkippedExistingSave`), so this is safe to call on every startup. Set
-  `ImportOptions.Overwrite = true` to deliberately re-import.
+The pipeline itself needs no `SaveManager`. To get the shards without saving anything — to inspect
+them, merge them into a store you already have, or save them yourself later — call it with no
+arguments:
+
+```csharp
+ShardStore imported = await pipeline.ImportAsync();   // runs the importers; writes nothing
+```
+
+- **Run-once by default.** When committing, a slot that already holds a save makes the call a no-op
+  (`SkippedExistingSave`) that runs no importer, so it is safe on every startup. Pass
+  `overwrite: true` to deliberately re-import.
+- **Main-thread work stays on the main thread.** Importers that do not report
+  `SupportsBackgroundImport`, and the save, always run on the main thread, even when the call is made
+  from another one. A caller awaiting from the main thread continues on it.
+- **All or nothing.** If an importer throws, two shards share an id, or the save fails, nothing is
+  committed, and shards already produced that implement `IDisposable` are disposed.
 - **Your old save is never touched.** The pipeline does not read, move or delete the legacy
   source — only you do, once you are satisfied the import worked.
 - **Parallel by default.** Importers reporting `SupportsBackgroundImport` are all scheduled onto
   the thread pool first, then the main-thread importers run *concurrently with them*; both groups
-  are joined before the save.
+  are joined before the store is built.
 - **Batched by type.** All payloads of one legacy type go through a single step, so importing 500
   records costs one scheduled task and one buffer — not 500. Your importer still maps one object at
   a time; the batching is internal.
@@ -903,7 +918,9 @@ work and always returns to the main thread before invoking layouts/storages — 
 on exception and cancellation paths.
 - `SaveManager`, `ShardStore`, storages and layouts implement `IDisposable`. Disposing a
 `SaveManager` cascades to its layout and the storage that layout wraps, so a single
-`using var manager = …` releases the whole chain; `ShardStore.Dispose` in turn disposes
+`using var manager = …` releases the whole chain, also while a save is still running: operations
+in flight finish first and the release follows the last of them, on the main thread, after which
+the manager throws `ObjectDisposedException`; `ShardStore.Dispose` in turn disposes
 any shard that is itself `IDisposable`, and `TransformStorage` disposes its transforms —
 each belongs to exactly one storage, so ownership is never ambiguous. A `StorageReadResult`
 reports a missing key as `Found == false`; when `Found` is true it owns a created
@@ -946,6 +963,9 @@ security or correctness boundary rather than an assert:
 - **caller-input validation on public entry points** — a null or empty slot, a null transform in a
   chain, and `FileStorage`'s path confinement (a key may not escape the save root, whether by `..`,
   by a rooted path, or by any other route the platform's own normalization would resolve outward).
+  A key may not contain a backslash either, on any platform. It separates directories on Windows
+  only, so the same key would name different files on a PC and on a phone, and off Windows a file
+  named with one can be written but not read back. Nest keys with `/`.
 
 ## Async Backend (UniTask optional)
 
@@ -979,7 +999,7 @@ Or manually add the scoped registry to your `Packages/manifest.json`:
 ```json
 {
   "dependencies": {
-    "com.saesentsessis.unity-data-shards": "0.6.0"
+    "com.saesentsessis.unity-data-shards": "0.7.0"
   },
   "scopedRegistries": [
     {
@@ -999,7 +1019,7 @@ awaits workflow inside Unity context:
 ```json
 {
   "dependencies": {
-    "com.saesentsessis.unity-data-shards": "0.6.0",
+    "com.saesentsessis.unity-data-shards": "0.7.0",
     "com.cysharp.unitask": "2.0.0"
   },
   "scopedRegistries": [
@@ -1018,7 +1038,7 @@ awaits workflow inside Unity context:
 ### Method 2: Unity package installer
 
 1. Download the latest `.unitypackage` from [GitHub Releases page](https://github.com/Saesentsessis/Unity-Data-Shards/releases).
-   - _Direct Link:_ [Unity-Data-Shards-Installer.unitypackage](https://github.com/Saesentsessis/Unity-Data-Shards/releases/download/0.6.0/Unity-Data-Shards-Installer.unitypackage)
+   - _Direct Link:_ [Unity-Data-Shards-Installer.unitypackage](https://github.com/Saesentsessis/Unity-Data-Shards/releases/download/0.7.0/Unity-Data-Shards-Installer.unitypackage)
 2. Import the downloaded package into your Unity project.
 3. The installer will automatically configure OpenUPM in your `manifest.json` file and install the package dependencies.
 
@@ -1034,7 +1054,7 @@ awaits workflow inside Unity context:
 You can specify exact release version of this package like this:
 
 ```
-https://github.com/Saesentsessis/Unity-Data-Shards.git?path=Unity-Data-Shards/Assets/root#0.6.0
+https://github.com/Saesentsessis/Unity-Data-Shards.git?path=Unity-Data-Shards/Assets/root#0.7.0
 ```
 
 You can repeat all steps for the optional dependency repository:
@@ -1061,8 +1081,6 @@ Rough sketches, not commitments — anything here may change shape or not ship a
   shard at a time instead of being handed a full arena. This is what would bring
   `MultiFileSaveLayout` from 47× its theoretical floor down to it — see
   [docs/performance-assesment.md](docs/performance-assesment.md).
-- [ ] **Import pipeline without a hard `SaveManager` dependency.** The pipeline should take objects
-  and emit ready shards; persisting them through `SaveManager` becomes an optional final step.
 
 ## Contributing
 

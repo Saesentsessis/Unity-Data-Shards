@@ -4,14 +4,43 @@ Known issues and ideas not scheduled for a release yet. Newest first.
 
 ## Issues
 
+### Statics under the 6000.5 lifecycle rules (reviewed 2026-12-08; `StorageGate` done, the rest open)
+
+- **Now:** only `StorageGate` carries a statics-cleanup attribute. With domain reload off, every other static lives
+  across play sessions.
+- **Done 2026-12-08:** `StorageGate.Gates` is reset when play mode is left (`StorageGate.Reset`, `[OnExitingPlayMode]`
+  on 6000.5+, `playModeStateChanged` before, `PERSISTENCE_LEGACY_LIFECYCLE` forces the older path), and carries
+  `[NoAutoStaticsCleanup]`. It is the only type handled so far.
+- **A choice:** `PlayerPrefsStorage.WarnedKeys` (integrity checks) makes the oversize warning fire once per key per
+  Editor session rather than per play session.
+- **Only need `[NoAutoStaticsCleanup]` with a reason** (kept on purpose): `SerializedTypeHelper`, `ShardSchemaHelper`,
+  `PlayerPrefsUtils`, `PersistenceMainThreadDispatcher`, the `[ThreadStatic]` writers (`NewtonsoftJsonSerializer`, the
+  System.Text.Json sample), `SubclassPickerDrawer`'s caches, and the types whose statics are immutable
+  (`PooledArrayBufferWriter`, `SerializableGuid`, `EnvelopeCodec`, `UnityJsonSerializer`, `AesCbcHmacTransform`,
+  `WindowsPlayerPrefsReader`, `SerializableGuidDrawer`, `SaveViewerWindow`, the MessagePack sample's resolver, some
+  test classes). `WebGLFileSystem` only exists in WebGL players. No static holds native memory.
+- **Pattern to follow:** the one in the user's other packages (`~/.claude/docs/unity-lifecycle.md`): attributes under
+  `#if UNITY_6000_5_OR_NEWER`, explicit resets from lifecycle methods with a pre-6000.5 fallback behind a
+  `PERSISTENCE_LEGACY_LIFECYCLE` define.
+- **Checked on 6000.7.0b4** (package installed by `file:` path in a clean project): compiles, and the analyzer raised
+  **no UAL0010**; it is not established whether it inspects packages at all. It did warn about
+  `[Conditional("DEVELOPMENT_BUILD")]` in `SaveManager.cs` (UAC0009: the directive is deprecated) and
+  `AppDomain.GetAssemblies()` in `SubclassPickerDrawer.cs` (UAC0005: may return unloaded assemblies).
+
 ### Check the two things the Save Viewer work left unverified (2026-12-08, from the 2026-07-30 design notes)
 
-- **`[SerializeReference]` fields on `SaveViewerWindow` across an Editor restart.** An `EditorWindow` is a
-  `ScriptableObject`, so the storage and layout descriptors serialize per window; whether they survive a full restart
-  through the layout file was never checked. Fallback if they don't: a `ScriptableSingleton` keyed by a window GUID.
-- **The fallback dispatcher without UniTask.** `PersistenceMainThreadDispatcher` (`PersistenceTaskFallback.cs`) drains
-  through the PlayerLoop and `EditorApplication.update`. Not confirmed in a real run with UniTask uninstalled: that the
-  window's refresh completes in edit mode, and that main-thread marshaling works in PlayMode.
+- **`[SerializeReference]` fields on `SaveViewerWindow` across an Editor restart: confirmed.** The user closed and
+  reopened the Editor on 2026-12-08 and the window kept its storage and layout descriptors (File Storage with its root
+  and extension, Single File layout). The slot list is not kept, by design (it is `[NonSerialized]`).
+- **The fallback dispatcher without UniTask: confirmed.** The user refreshed the Save Viewer in the dev project
+  (no UniTask installed) on 2026-12-08 and it works. Main-thread marshaling in PlayMode is exercised by the import
+  tests on the `Task` backend.
+- **Play mode with domain reload disabled.** Scene for it: `Assets/SaveViewerCheck/SaveViewerCheck.unity` in the dev
+  project (menu `Tools/Saesentsessis/Persistence/Open Save Viewer Check Scene`); its `FileStorageWriteOnStart` saves
+  through a `FileStorage` on `Start` and can repeat. Confirmed by the user on 2026-12-08 with domain reload disabled:
+  one save on Start, the viewer listed it during play, and the window kept its list after play mode was left. Not
+  confirmed: a save interrupted by stopping play mode (Repeat Every Seconds > 0, several rounds, Refresh after each
+  stop), which is the case `StorageGate.Reset` exists for; only the tests cover it.
 - **How:** remove UniTask from the dev project (or use a `Unity-Tests/` project without it), open the Save Viewer on a
   `FileStorage`, refresh, restart the Editor, then run the PlayMode suite.
 
@@ -44,15 +73,6 @@ Known issues and ideas not scheduled for a release yet. Newest first.
 - **Don't start without a reason:** multi-file's allocation is now exactly the save size. This is the right change for
   a project saving thousands of small shards and over-engineering for one saving a dozen.
 - The full working plan (`docs/performance-minimization-plan.md`) exists only in a local git stash on `dev/main`.
-
-### Import pipeline without a hard `SaveManager` dependency (README "Upcoming Changes")
-
-- **What:** `ShardImportPipeline` holds a `SaveManager` and ends by committing a save through it. The pipeline should
-  take objects and emit ready shards; persisting them through `SaveManager` becomes an optional last step.
-- **Keep:** the legacy source is never read, moved or deleted by the pipeline (an import stays reversible);
-  deterministic ids from strings stay opt-in for the importer.
-- **Not decided:** the shape of the output (a `ShardStore`, a list of shards) and what `ImportResult` reports when
-  nothing is saved.
 
 ### Storage integrations: Steam Cloud, Google Play Games, Epic Online Services, PlayFab (README "Upcoming Changes")
 

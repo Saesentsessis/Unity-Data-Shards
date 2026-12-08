@@ -21,7 +21,10 @@ namespace Saesentsessis.Persistence.Tests
 		private static async SampleTask SaveSample()
 		{
 			var storage = new MemoryStorage();
-			using var manager = new SaveManager(new UnityJsonSerializer(), new SingleFileSaveLayout(storage));
+
+			// Not `using`: the manager is handed back to the test, which loads through it and disposes
+			// it. Returning one that this method had already disposed used to go unnoticed.
+			var manager = new SaveManager(new UnityJsonSerializer(), new SingleFileSaveLayout(storage));
 			var shards = new List<IDataShard>
 			{
 				new TestShard(Guid.NewGuid(), 1, "one"),
@@ -34,7 +37,8 @@ namespace Saesentsessis.Persistence.Tests
 		[UnityTest]
 		public IEnumerator TruncationAtEveryOffset_ThrowsCorrupted() => AsyncTest.Run(async () =>
 		{
-			var (storage, manager) = await SaveSample();
+			var (storage, sample) = await SaveSample();
+			using var manager = sample;
 			var intact = storage.Data[Slot];
 
 			for (var length = 0; length < intact.Length; length++)
@@ -54,7 +58,8 @@ namespace Saesentsessis.Persistence.Tests
 		[UnityTest]
 		public IEnumerator SingleBitFlip_ThrowsCorrupted() => AsyncTest.Run(async () =>
 		{
-			var (storage, manager) = await SaveSample();
+			var (storage, sample) = await SaveSample();
+			using var manager = sample;
 			var intact = storage.Data[Slot];
 
 			// Every byte past the checksum field is covered by the hash.
