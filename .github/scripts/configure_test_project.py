@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Puts a Unity test project into one cell of the CI test matrix.
 
-    configure_test_project.py <project> [--defines "A;B"] [--unitask <version>] [--group <name>]
+    configure_test_project.py <project> [--defines "A;B"] [--unitask <version>] [--newtonsoft <version>]
+                              [--group <name>]
 
 --defines  Scripting define symbols for the build target group, replacing whatever the project has
            for it. Empty (the default) removes them all.
@@ -11,6 +12,10 @@
 --unitask  Adds com.cysharp.unitask at that version to Packages/manifest.json, which switches the
            package to its UniTask backend. Omitted or empty: the manifest's dependencies are left
            as they are, so the package runs on its System.Threading.Tasks backend.
+--newtonsoft
+           Adds com.unity.nuget.newtonsoft-json at that version to Packages/manifest.json, which
+           compiles the Newtonsoft integration and its tests. Omitted or empty: it stays out, so
+           the run also proves the package builds and passes without it.
 
 Only ProjectSettings/ProjectSettings.asset and Packages/manifest.json are written. Both are tracked,
 so `git checkout -- <the two files>` undoes everything this script does.
@@ -23,6 +28,7 @@ import re
 import sys
 
 UNITASK = "com.cysharp.unitask"
+NEWTONSOFT = "com.unity.nuget.newtonsoft-json"
 DEFINES_BLOCK = re.compile(r"^  scriptingDefineSymbols:(?: \{\})?[ \t]*\r?\n((?:    [^\r\n]*\r?\n)*)", re.MULTILINE)
 
 
@@ -58,7 +64,8 @@ def set_defines(project, defines, group):
     write(path, text[:match.start()] + block + text[match.end():])
 
 
-def set_unitask(project, version):
+def add_dependency(project, package, version, needs_scope):
+    """needs_scope: the package comes from a scoped registry (OpenUPM), not from Unity's own."""
     path = os.path.join(project, "Packages", "manifest.json")
     text = read(path)
 
@@ -66,17 +73,18 @@ def set_unitask(project, version):
     # for Unity, so they are tolerated here rather than "fixed" in the tracked file.
     manifest = json.loads(re.sub(r",(\s*[}\]])", r"\1", text))
 
-    if UNITASK in manifest.get("dependencies", {}):
-        sys.exit(f"error: {path} already depends on {UNITASK}; the matrix expects to add it itself")
+    if package in manifest.get("dependencies", {}):
+        sys.exit(f"error: {path} already depends on {package}; the matrix expects to add it itself")
 
-    scoped = any(UNITASK.startswith(scope)
-                 for registry in manifest.get("scopedRegistries", [])
-                 for scope in registry.get("scopes", []))
-    if not scoped:
-        sys.exit(f"error: {path} has no scoped registry covering {UNITASK}")
+    if needs_scope:
+        scoped = any(package.startswith(scope)
+                     for registry in manifest.get("scopedRegistries", [])
+                     for scope in registry.get("scopes", []))
+        if not scoped:
+            sys.exit(f"error: {path} has no scoped registry covering {package}")
 
     # A textual insert, so the rest of the file keeps its formatting.
-    updated, count = re.subn(r'("dependencies"\s*:\s*\{)', rf'\1\n    "{UNITASK}": "{version}",', text, count=1)
+    updated, count = re.subn(r'("dependencies"\s*:\s*\{)', rf'\1\n    "{package}": "{version}",', text, count=1)
     if count != 1:
         sys.exit(f"error: no dependencies block in {path}")
 
@@ -88,18 +96,23 @@ def main():
     parser.add_argument("project")
     parser.add_argument("--defines", default="")
     parser.add_argument("--unitask", default="")
+    parser.add_argument("--newtonsoft", default="")
     parser.add_argument("--group", default="Standalone")
     arguments = parser.parse_args()
 
     defines = ";".join(part.strip() for part in arguments.defines.split(";") if part.strip())
     unitask = arguments.unitask.strip()
+    newtonsoft = arguments.newtonsoft.strip()
 
     set_defines(arguments.project, defines, arguments.group)
     if unitask:
-        set_unitask(arguments.project, unitask)
+        add_dependency(arguments.project, UNITASK, unitask, needs_scope=True)
+    if newtonsoft:
+        add_dependency(arguments.project, NEWTONSOFT, newtonsoft, needs_scope=False)
 
     print(f"{arguments.project}: {arguments.group} defines [{defines or 'none'}], "
-          f"backend {'UniTask ' + unitask if unitask else 'System.Threading.Tasks'}")
+          f"backend {'UniTask ' + unitask if unitask else 'System.Threading.Tasks'}, "
+          f"Newtonsoft {newtonsoft or 'none'}")
 
 
 if __name__ == "__main__":

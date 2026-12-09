@@ -108,8 +108,9 @@ serialization starts, so `SaveManager` leaves that gap and serializes the shards
 writes the envelope, the blob index and the payload length into the gap and hands the same buffer to storage: the
 buffer the shards were serialized into is the file. With `FileStorage`, nothing is copied on the way to disk.
 
-**Loading** briefly holds about twice the save: the storage reads the whole file into one buffer, the layout copies
-the payload out of it into a second one, and the first is freed before the shards are deserialized.
+**Loading** holds the save once: the storage reads the whole file into one buffer, in the allocator the caller asked
+for, and the payload handed on for deserialization is a view into the end of that buffer. Nothing is copied. (Before
+0.8.0 the layout copied the payload into a second buffer, so a load briefly held twice the save.)
 
 Serializers and storages add their own costs on top: `UnityJsonSerializer` keeps a string per shard, and
 `PlayerPrefsStorage` and transforms build their own buffers. [Performance](Performance.md) lists what each

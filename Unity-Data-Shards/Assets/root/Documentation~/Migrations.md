@@ -73,6 +73,7 @@ Both kinds live in one registry and chain into each other.
 | `MigrationRegistry()`                                     | An empty registry.                                                                                                                                          |
 | `MigrationRegistry(IReadOnlyList<IShardMigration>)`       | A registry with these migrations, validated like `Register`.                                                                                               |
 | `Register(IShardMigration)`                               | Adds a migration. Throws `ArgumentException` when one is already registered for the same stored name and version, or when a same-type step doesn't raise the version. |
+| `Validate()`                                              | Checks every chain against the current shard types: removes unreachable same-type steps with a warning, throws for gaps, overshoots, cycles and non-shard targets (see [Rules and limits](#rules-and-limits)). |
 | `HasMigration(string typeName, int version)`              | Whether a chain starts at this stored state.                                                                                                                |
 | `MigrateToLatest(ReadOnlySpan<byte>, string, int, out Type)` | Runs the chain on one blob and returns a `PooledArrayBufferWriter` holding the result, which the caller disposes. `SaveManager` calls it; you normally don't. |
 
@@ -200,10 +201,22 @@ The registry is keyed by the **stored** name, so a migration can start from a ty
   registry doesn't support branching paths.
 - **Same-type steps must raise the version.** A step whose `FromTypeName` equals `ToType.FullName` and whose
   `ToVersion` is not greater than `FromVersion` is rejected at registration.
-- **At most 64 steps per chain.** `Register` can't see a cycle that runs across types (A to B to A); the chain
-  stops after 64 steps with `InvalidOperationException` instead of looping forever.
-- **The chain must end on the current version.** Ending below the final type's `[ShardSchema]` version throws
-  ("chain is broken"), and so does ending above it.
+- **Chains are checked when they are complete** (`Validate()`, run by `MigrationRegistryBuilder.Build()` and by the
+  `SaveManager` constructor; call it yourself after registering steps one by one). It throws one
+  `InvalidOperationException` listing every problem:
+  - a **gap**: a chain stops below its final type's current `[ShardSchema]` version;
+  - an **overshoot**: a step goes past the current version, so data at its start could never become current data;
+  - a **cycle**, across types included (A to B to A);
+  - a step whose target type is not an `IDataShard` class.
+
+  A same-type step that starts at or above its type's current version (`Player v3 -> v4` while `Player` is at v3) is
+  **removed with one warning**: no save of this build can reach it. A step from a type name that no longer resolves
+  (deleted code) is never treated that way.
+- **Steps registered after the manager was built** are checked when a save loads: a chain that ends below or above
+  the current version throws there ("chain is broken"), and a chain longer than 64 steps (a cycle) stops with
+  `InvalidOperationException` instead of looping forever.
+- **A step may skip versions** (`v1 -> v3`): it only has to land on the current version, or on a state the next step
+  starts from.
 - **A failing step fails the load.** Whatever `Migrate` or `Convert` throws comes out of `LoadAsync`; nothing is
   written back.
 - Each step reads one buffer and writes the other; the two buffers are pooled and reused along the chain, so a long

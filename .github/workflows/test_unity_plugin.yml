@@ -38,6 +38,11 @@ on:
         required: false
         type: string
         default: ""
+      newtonsoftVersion:
+        description: Newtonsoft Json version to install for the run (empty = without the Newtonsoft integration)
+        required: false
+        type: string
+        default: ""
       platforms:
         description: GameCI editor images to run on, as a JSON array
         required: false
@@ -49,12 +54,13 @@ on:
       unityVersion: { required: true, type: string }
       testMode: { required: true, type: string }
       # One cell of the configuration matrix. The package compiles differently under each of its
-      # two scripting defines and with or without UniTask, so every combination is its own run.
-      # Callers pass all three explicitly. The defaults are empty on purpose: an empty value is a
+      # two scripting defines, with or without UniTask and with or without Newtonsoft, so every
+      # combination is its own run. Callers pass all four explicitly. The defaults are empty on purpose: an empty value is a
       # real configuration here (no defines, no UniTask), so it must never mean "use a default".
       variant: { required: false, type: string, default: task }
       defines: { required: false, type: string, default: "" }
       unitaskVersion: { required: false, type: string, default: "" }
+      newtonsoftVersion: { required: false, type: string, default: "" }
       platforms: { required: false, type: string, default: '["base", "windows-mono"]' }
     secrets:
       UNITY_LICENSE: { required: true }
@@ -109,17 +115,18 @@ jobs:
       # --------------------------------------------------------------------- #
       # 2-c. Put the test project into this run's configuration
       # --------------------------------------------------------------------- #
-      # Writes the scripting defines into the project's Player settings and, for the UniTask
-      # variants, adds UniTask to its manifest. Both files are tracked; "Restore the test project"
+      # Writes the scripting defines into the project's Player settings and, for the variants that
+      # ask for them, adds UniTask and Newtonsoft to its manifest. Both files are tracked; "Restore the test project"
       # below puts them back. Inputs go through the environment, never into the script text.
       - name: Configure the test project
         shell: bash
         env:
           DEFINES: ${{ inputs.defines }}
           UNITASK_VERSION: ${{ inputs.unitaskVersion }}
+          NEWTONSOFT_VERSION: ${{ inputs.newtonsoftVersion }}
         run: |
           python3 .github/scripts/configure_test_project.py "$PROJECT_PATH" \
-            --defines "$DEFINES" --unitask "$UNITASK_VERSION"
+            --defines "$DEFINES" --unitask "$UNITASK_VERSION" --newtonsoft "$NEWTONSOFT_VERSION"
           git --no-pager diff --stat -- "$PROJECT_PATH"
 
       # --------------------------------------------------------------------- #
@@ -133,7 +140,7 @@ jobs:
           # Content-based key: cache entries are immutable, so a fixed key would
           # never be refreshed. restore-keys falls back to the newest prior cache
           # for this config so Unity only reimports what changed.
-          # The variant is part of the key: a Library built with UniTask or other defines must never
+          # The variant is part of the key: a Library built with other packages or defines must never
           # be restored into a run without them. hashFiles sees the files as configured above.
           key: Library-${{ inputs.unityVersion }}-${{ inputs.testMode }}-${{ inputs.variant }}-${{ matrix.platform }}-${{ hashFiles(format('{0}/Assets/**', inputs.projectPath), format('{0}/Packages/**', inputs.projectPath), format('{0}/ProjectSettings/**', inputs.projectPath), 'Unity-Data-Shards/Assets/root/**') }}
           restore-keys: |
@@ -236,7 +243,7 @@ jobs:
       # --------------------------------------------------------------------- #
       # Always runs, also after a failure, and before the cache is saved (the cache action saves in
       # its post step, at the end of the job): the tracked files go back to what is committed and
-      # UniTask leaves the project, so nothing of this variant outlives the run. Unity runs in
+      # UniTask and Newtonsoft leave the project, so nothing of this variant outlives the run. Unity runs in
       # Docker as root, so the files are taken back first.
       - name: Restore the test project
         if: always()
@@ -245,17 +252,19 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" "$PROJECT_PATH/Packages" "$PROJECT_PATH/ProjectSettings"
           git checkout -- "$PROJECT_PATH/Packages/manifest.json" "$PROJECT_PATH/ProjectSettings/ProjectSettings.asset"
 
-          # The lock file is generated (not tracked) and would pin UniTask for the next resolve.
+          # The lock file is generated (not tracked) and would pin the added packages for the next resolve.
           sudo rm -f "$PROJECT_PATH/Packages/packages-lock.json"
 
-          if [ -d "$PROJECT_PATH/Library/PackageCache" ]; then
-            sudo find "$PROJECT_PATH/Library/PackageCache" -maxdepth 1 -name 'com.cysharp.unitask*' -exec rm -rf {} +
-          fi
+          for package in com.cysharp.unitask com.unity.nuget.newtonsoft-json; do
+            if [ -d "$PROJECT_PATH/Library/PackageCache" ]; then
+              sudo find "$PROJECT_PATH/Library/PackageCache" -maxdepth 1 -name "$package*" -exec rm -rf {} +
+            fi
 
-          if grep -q 'com.cysharp.unitask"[[:space:]]*:' "$PROJECT_PATH/Packages/manifest.json"; then
-            echo "::error::UniTask is still a dependency of $PROJECT_PATH after the cleanup."
-            exit 1
-          fi
+            if grep -q "\"$package\"[[:space:]]*:" "$PROJECT_PATH/Packages/manifest.json"; then
+              echo "::error::$package is still a dependency of $PROJECT_PATH after the cleanup."
+              exit 1
+            fi
+          done
 
           git --no-pager status --short -- "$PROJECT_PATH"
 

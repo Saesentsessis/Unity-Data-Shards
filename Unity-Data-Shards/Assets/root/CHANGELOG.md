@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - Unreleased
+
+### Changed
+
+- **`NewtonsoftJsonSerializer` constructed without settings uses `ObjectCreationHandling.Replace` and `DateParseHandling.None`.** With Newtonsoft's default, a list a shard already held (filled by a field initializer or its constructor) got the loaded items appended, so it grew on every load. A string that looks like a date now stays a string in `object` or `JToken` members. Settings you pass are used as given; start them from the new `NewtonsoftJsonSerializer.CreateDefaultSettings()` to get the same behaviour.
+- **Migration chains are checked when they are complete:** `MigrationRegistryBuilder.Build()` and the `SaveManager` constructor run the new `MigrationRegistry.Validate()`, which throws one `InvalidOperationException` listing every gap, overshoot, cycle and non-shard target type, instead of each surfacing on the first load of an affected save. A same-type step that starts at or above its type's current `[ShardSchema]` version can never run, and is removed with a warning.
+- **`SingleFileSaveLayout` loads without copying the payload.** The file is read in the caller's allocator and the payload is a view into it; until now it was copied into a second buffer, so a load briefly held twice the save.
+- A negative `[ShardSchema]` version throws `InvalidOperationException` naming the type, the first time the type is saved or loaded.
+
+### Added
+
+- `NewtonsoftJsonSerializer.CreateDefaultSettings()`, `MigrationRegistry.Validate()`.
+- `SaveLayoutResult(envelope, buffer, payloadOffset, payloadLength, ranges)`: a result whose payload is a view into a buffer it owns and releases. A range outside the buffer throws `ArgumentOutOfRangeException` in players too, not only where Collections checks are on.
+
+
 ## [0.7.1] - 2026-12-09
 
 ### Changed

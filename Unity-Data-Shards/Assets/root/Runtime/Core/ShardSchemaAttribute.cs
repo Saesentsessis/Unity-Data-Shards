@@ -33,7 +33,19 @@ namespace Saesentsessis.Persistence.Core
 		private static int CacheMiss(Type shardType)
 		{
 			return Cache.GetOrAdd(shardType, static type =>
-				((ShardSchemaAttribute)Attribute.GetCustomAttribute(type, typeof(ShardSchemaAttribute)))?.Version ?? 0);
+			{
+				var version = ((ShardSchemaAttribute)Attribute.GetCustomAttribute(type, typeof(ShardSchemaAttribute)))?.Version ?? 0;
+
+				// Never [Conditional]: a version is stored in every save and compared on every load, and a
+				// negative one can't be ordered against a missing attribute (0). Thrown here, the first
+				// save or load of the type names it; GetOrAdd caches nothing when the factory throws.
+				if (version < 0)
+					throw new InvalidOperationException(
+						$"[ShardSchema({version})] on {type.FullName} is negative. Schema versions start at 0 (no attribute) " +
+						"and only go up.");
+
+				return version;
+			});
 		}
 	}
 }

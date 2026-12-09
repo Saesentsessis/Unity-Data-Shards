@@ -99,10 +99,21 @@ using Saesentsessis.Persistence.Serialization.Newtonsoft;
 
 var manager = new SaveManager(new NewtonsoftJsonSerializer(), layout);
 
-// Or with your own settings:
-var settings = new JsonSerializerSettings { Formatting = Formatting.Indented };
+// Or with your own settings, starting from the package's defaults:
+var settings = NewtonsoftJsonSerializer.CreateDefaultSettings();
+settings.Formatting = Formatting.Indented;
 var custom = new NewtonsoftJsonSerializer(settings);
 ```
+
+- **Defaults when you pass no settings** (`CreateDefaultSettings()` returns a fresh copy of them): Newtonsoft's own,
+  except
+  - `ObjectCreationHandling.Replace`: a list the shard already holds (filled by a field initializer or its
+    constructor) is replaced by the loaded one. With Newtonsoft's default `Auto` the loaded items are appended to it,
+    so such a list grows on every load.
+  - `DateParseHandling.None`: a string that looks like a date stays a string in members typed `object` or `JToken`.
+
+  `MaxDepth` stays at Newtonsoft's 64. Settings you pass are used as given, so start them from
+  `CreateDefaultSettings()` (not `new JsonSerializerSettings()`) unless you want Newtonsoft's behaviour.
 
 - **Unity's member rules by default.** Unless the settings already have a `ContractResolver`, it uses
   `UnitySerializationContractResolver`: public instance fields and private `[SerializeField]` fields, base classes

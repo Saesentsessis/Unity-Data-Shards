@@ -1,11 +1,15 @@
 #if PERSISTENCE_HAS_NEWTONSOFT
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using System.Text;
+using Newtonsoft.Json;
 using NUnit.Framework;
 using Saesentsessis.Persistence.Core;
 using Saesentsessis.Persistence.Layout;
+using Saesentsessis.Persistence.Serialization;
 using Saesentsessis.Persistence.Serialization.Newtonsoft;
+using UnityEngine;
 using UnityEngine.TestTools;
 
 namespace Saesentsessis.Persistence.Tests
@@ -13,6 +17,88 @@ namespace Saesentsessis.Persistence.Tests
 	public class NewtonsoftSerializerTests
 	{
 		private const string Slot = "newtonsoft-slot";
+
+		/// <summary>A shard whose list starts filled, as a field initializer or constructor leaves it.</summary>
+		[Serializable]
+		public sealed class PrefilledListShard : IDataShard
+		{
+			[SerializeField] private SerializableGuid id;
+			[SerializeField] public List<int> values = new() { 1, 2, 3 };
+			[SerializeField] public object note;
+
+			public PrefilledListShard() { }
+
+			public PrefilledListShard(Guid id) => this.id = id;
+
+			public SerializableGuid Identifier => id;
+		}
+
+		private static PrefilledListShard RoundTrip(ISerializer serializer, PrefilledListShard shard)
+		{
+			using var writer = new Saesentsessis.Persistence.Buffers.PooledArrayBufferWriter();
+			serializer.Serialize(shard, shard.GetType(), writer);
+
+			return (PrefilledListShard)serializer.Deserialize(writer.WrittenSpan, typeof(PrefilledListShard));
+		}
+
+		[Test]
+		public void DefaultSettings_ReplaceAPrefilledListInsteadOfAppendingToIt()
+		{
+			var shard = new PrefilledListShard(Guid.NewGuid()) { values = new List<int> { 7, 8 } };
+
+			var loaded = RoundTrip(new NewtonsoftJsonSerializer(), shard);
+
+			// Newtonsoft's own default reuses the list the constructor filled and appends: 1, 2, 3, 7, 8.
+			CollectionAssert.AreEqual(new[] { 7, 8 }, loaded.values);
+		}
+
+		[Test]
+		public void UnityJsonSerializer_AlsoReplacesAPrefilledList()
+		{
+			// The same shard through JsonUtility, so the two built-in serializers agree.
+			var shard = new PrefilledListShard(Guid.NewGuid()) { values = new List<int> { 7, 8 } };
+
+			var loaded = RoundTrip(new UnityJsonSerializer(), shard);
+
+			CollectionAssert.AreEqual(new[] { 7, 8 }, loaded.values);
+		}
+
+		[Test]
+		public void DefaultSettings_KeepADateLikeStringAString()
+		{
+			var shard = new PrefilledListShard(Guid.NewGuid()) { note = "2026-12-09T10:30:00Z" };
+
+			var loaded = RoundTrip(new NewtonsoftJsonSerializer(), shard);
+
+			Assert.IsInstanceOf<string>(loaded.note, "Newtonsoft's default would have parsed it into a DateTime.");
+			Assert.AreEqual("2026-12-09T10:30:00Z", loaded.note);
+		}
+
+		[Test]
+		public void CreateDefaultSettings_ChangesOnlyCreationAndDateHandling()
+		{
+			var defaults = NewtonsoftJsonSerializer.CreateDefaultSettings();
+			var newtonsoft = new JsonSerializerSettings();
+
+			Assert.AreEqual(ObjectCreationHandling.Replace, defaults.ObjectCreationHandling);
+			Assert.AreEqual(DateParseHandling.None, defaults.DateParseHandling);
+			Assert.AreEqual(newtonsoft.MaxDepth, defaults.MaxDepth, "MaxDepth stays Newtonsoft's own default.");
+			Assert.AreNotSame(defaults, NewtonsoftJsonSerializer.CreateDefaultSettings(), "A fresh instance every call.");
+		}
+
+		[Test]
+		public void SettingsYouPass_KeepTheirOwnCreationHandling()
+		{
+			// Only null gets the new defaults: Newtonsoft can't tell a value set on purpose from its default,
+			// so settings passed in keep Newtonsoft's behaviour, appending included.
+			var settings = new JsonSerializerSettings();
+			var shard = new PrefilledListShard(Guid.NewGuid()) { values = new List<int> { 7, 8 } };
+
+			var loaded = RoundTrip(new NewtonsoftJsonSerializer(settings), shard);
+
+			Assert.AreEqual(ObjectCreationHandling.Auto, settings.ObjectCreationHandling);
+			CollectionAssert.AreEqual(new[] { 1, 2, 3, 7, 8 }, loaded.values);
+		}
 
 		[UnityTest]
 		public IEnumerator RoundTrip_PreservesShardData() => AsyncTest.Run(async () =>

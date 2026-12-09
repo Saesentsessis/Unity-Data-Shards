@@ -56,6 +56,7 @@ namespace Saesentsessis.Persistence
 			// Never [Conditional]: caller input. Unchecked, a null layout fails inside the pipeline's
 			// constructor and a null serializer only on the first save.
 			ThrowIfNull(serializer, layout);
+			migrations?.Validate();
 			_pipeline = new UnmanagedPipeline(serializer, layout);
 			_migrations = migrations;
 			migrations?.BindSerializer(serializer);
@@ -64,6 +65,7 @@ namespace Saesentsessis.Persistence
 		public SaveManager(ISerializer serializer, IManagedSaveLayout layout, MigrationRegistry migrations = null)
 		{
 			ThrowIfNull(serializer, layout);
+			migrations?.Validate();
 			_pipeline = new ManagedPipeline(serializer, layout);
 			_migrations = migrations;
 			migrations?.BindSerializer(serializer);

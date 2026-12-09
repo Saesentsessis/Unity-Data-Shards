@@ -9,6 +9,15 @@ using Saesentsessis.Persistence.Layout;
 using Saesentsessis.Persistence.Serialization;
 using UnityEngine;
 using UnityEngine.TestTools;
+#if PERSISTENCE_HAS_UNITASK
+using TaskType = Cysharp.Threading.Tasks.UniTask;
+using BoolTask = Cysharp.Threading.Tasks.UniTask<bool>;
+using ManagedSaveLayoutTask = Cysharp.Threading.Tasks.UniTask<Saesentsessis.Persistence.Layout.ManagedSaveLayoutResult>;
+#else
+using TaskType = System.Threading.Tasks.Task;
+using BoolTask = System.Threading.Tasks.Task<bool>;
+using ManagedSaveLayoutTask = System.Threading.Tasks.Task<Saesentsessis.Persistence.Layout.ManagedSaveLayoutResult>;
+#endif
 
 namespace Saesentsessis.Persistence.Tests
 {
@@ -20,6 +29,297 @@ namespace Saesentsessis.Persistence.Tests
 	{
 		private static readonly string Legacy = typeof(LegacyShard).FullName;
 		private static readonly string Modern = typeof(ModernShard).FullName;
+
+		/// <summary>A type name no class answers to any more: what a migration from deleted code starts at.</summary>
+		private const string Deleted = "Game.Removed.PlayerShard";
+
+		[Serializable]
+		[ShardSchema(-1)]
+		private sealed class NegativeSchemaShard : IDataShard
+		{
+			public SerializableGuid Identifier => default;
+		}
+
+		#region Validate (0.8.0): LegacyShard is at v1, ModernShard at v2
+
+		private struct StructShard : IDataShard
+		{
+			public SerializableGuid Identifier => default;
+		}
+
+		[Serializable]
+		[ShardSchema(0)]
+		private sealed class ExplicitZeroShard : IDataShard
+		{
+			public SerializableGuid Identifier => default;
+		}
+
+		private sealed class NoAttributeShard : IDataShard
+		{
+			public SerializableGuid Identifier => default;
+		}
+
+		/// <summary>Only built, never used: the managed constructor's validation is all that is under test.</summary>
+		private sealed class UnusedManagedLayout : IManagedSaveLayout
+		{
+			public bool RequiresFullSnapshot => true;
+
+			public TaskType WriteAsync(string slot, SaveEnvelope envelope, ReadOnlyMemory<byte> payload,
+				ReadOnlyMemory<ShardBlobRange> ranges, System.Threading.CancellationToken cancellation = default)
+				=> throw new NotSupportedException();
+
+			public ManagedSaveLayoutTask ReadAsync(string slot, System.Threading.CancellationToken cancellation = default)
+				=> throw new NotSupportedException();
+
+			public BoolTask ExistsAsync(string slot, System.Threading.CancellationToken cancellation = default)
+				=> throw new NotSupportedException();
+
+			public TaskType DeleteAsync(string slot, System.Threading.CancellationToken cancellation = default)
+				=> throw new NotSupportedException();
+
+			public void Dispose() { }
+		}
+
+		[Test]
+		public void Validate_EmptyRegistry_Passes() => Assert.DoesNotThrow(new MigrationRegistry().Validate);
+
+		[Test]
+		public void Validate_StructTarget_Throws()
+		{
+			var registry = Registry(new StepMigration(Deleted, 1, typeof(StructShard), 1));
+
+			var exception = Assert.Throws<InvalidOperationException>(registry.Validate);
+
+			StringAssert.Contains("not an IDataShard class", exception.Message);
+		}
+
+		[Test]
+		public void Validate_CrossTypeStepFromALiveTypeAtItsCurrentVersion_IsKept()
+		{
+			// Only same-type steps can be "future": LegacyShard is at v1, but Legacy v1 -> Modern v2 is how
+			// current Legacy data becomes Modern data, so it stays and nothing is warned about.
+			var registry = Registry(new StepMigration(Legacy, 1, typeof(ModernShard), 2));
+
+			registry.Validate();
+
+			Assert.IsTrue(registry.HasMigration(Legacy, 1));
+			LogAssert.NoUnexpectedReceived();
+		}
+
+		[Test]
+		public void Validate_SameTypeStepOnANegativeSchemaType_IsReportedNotRemoved()
+		{
+			var name = typeof(NegativeSchemaShard).FullName;
+			var registry = Registry(new StepMigration(name, 1, typeof(NegativeSchemaShard), 2));
+
+			var exception = Assert.Throws<InvalidOperationException>(registry.Validate);
+
+			StringAssert.Contains("is negative", exception.Message);
+			Assert.IsTrue(registry.HasMigration(name, 1), "A type whose version can't be read can't be judged a future step.");
+			LogAssert.NoUnexpectedReceived();
+		}
+
+		[Test]
+		public void ShardSchema_ZeroAndNoAttribute_AreBothVersionZero()
+		{
+			Assert.AreEqual(0, ShardSchemaHelper.GetVersion(typeof(ExplicitZeroShard)));
+			Assert.AreEqual(0, ShardSchemaHelper.GetVersion(typeof(NoAttributeShard)));
+		}
+
+		[UnityTest]
+		public IEnumerator Save_OfAShardWithANegativeSchema_ThrowsNamingTheType() => AsyncTest.Run(async () =>
+		{
+			using var manager = new SaveManager(new UnityJsonSerializer(), new SingleFileSaveLayout(new MemoryStorage()));
+
+			InvalidOperationException refused = null;
+
+			try { await manager.SaveAsync("negative-slot", new List<IDataShard> { new NegativeSchemaShard() }); }
+			catch (InvalidOperationException exception) { refused = exception; }
+
+			Assert.IsNotNull(refused, "A save stores the version; a negative one must be refused, not written.");
+			StringAssert.Contains(typeof(NegativeSchemaShard).FullName, refused.Message);
+		});
+
+		[Test]
+		public void SaveManagerBuilder_WithARegistryBuilder_Validates()
+		{
+			var builder = new SaveManagerBuilder()
+				.WithSerializer(new UnityJsonSerializer())
+				.WithLayout(new SingleFileSaveLayout(new MemoryStorage()))
+				.WithMigrations(new MigrationRegistryBuilder().Add(new StepMigration(Legacy, 0, typeof(ModernShard), 1)));
+
+			Assert.Throws<InvalidOperationException>(() => builder.Build());
+		}
+
+		[Test]
+		public void SaveManager_ManagedConstructor_Validates()
+		{
+			var registry = Registry(new StepMigration(Modern, 1, typeof(ModernShard), 3));
+
+			Assert.Throws<InvalidOperationException>(() => new SaveManager(new UnityJsonSerializer(), new UnusedManagedLayout(), registry));
+		}
+
+		private static MigrationRegistry Registry(params IShardMigration[] steps)
+		{
+			var registry = new MigrationRegistry();
+
+			foreach (var step in steps)
+				registry.Register(step);
+
+			return registry;
+		}
+
+		[Test]
+		public void Validate_CompleteChains_Pass()
+		{
+			var registry = Registry(
+				new StepMigration(Legacy, 0, typeof(LegacyShard), 1),
+				new StepMigration(Deleted, 3, typeof(ModernShard), 1),
+				new StepMigration(Modern, 1, typeof(ModernShard), 2));
+
+			Assert.DoesNotThrow(registry.Validate);
+			Assert.IsTrue(registry.HasMigration(Deleted, 3), "A deleted type is what migrations exist for: never a future step.");
+		}
+
+		[Test]
+		public void Validate_SkipAheadStep_IsAValidChain()
+		{
+			// One step may jump several versions: v0 -> v2 lands on ModernShard's current version.
+			Assert.DoesNotThrow(Registry(new StepMigration(Modern, 0, typeof(ModernShard), 2)).Validate);
+		}
+
+		[Test]
+		public void Validate_Gap_Throws()
+		{
+			var registry = Registry(new StepMigration(Legacy, 0, typeof(ModernShard), 1));
+
+			var exception = Assert.Throws<InvalidOperationException>(registry.Validate);
+
+			StringAssert.Contains($"Gap: no migration from {Modern} v1", exception.Message);
+		}
+
+		[Test]
+		public void Validate_Overshoot_Throws()
+		{
+			var registry = Registry(new StepMigration(Modern, 1, typeof(ModernShard), 3));
+
+			var exception = Assert.Throws<InvalidOperationException>(registry.Validate);
+
+			StringAssert.Contains($"Overshoot: {Modern} v1 -> {Modern} v3", exception.Message);
+		}
+
+		[Test]
+		public void Validate_Cycle_Throws()
+		{
+			// Modern v0 -> Legacy v0 -> Modern v0: both targets sit below their current version, so the walk loops.
+			var registry = Registry(
+				new StepMigration(Modern, 0, typeof(LegacyShard), 0),
+				new StepMigration(Legacy, 0, typeof(ModernShard), 0));
+
+			var exception = Assert.Throws<InvalidOperationException>(registry.Validate);
+
+			StringAssert.Contains("Cycle:", exception.Message);
+			Assert.AreEqual(1, CountOf(exception.Message, "Cycle:"), "One cycle, reported once whichever step the walk started from.");
+		}
+
+		[Test]
+		public void Validate_TargetThatIsNotAShard_Throws()
+		{
+			var registry = Registry(new StepMigration(Deleted, 1, typeof(string), 1));
+
+			var exception = Assert.Throws<InvalidOperationException>(registry.Validate);
+
+			StringAssert.Contains("not an IDataShard class", exception.Message);
+		}
+
+		[Test]
+		public void Validate_ListsEveryProblemAtOnce()
+		{
+			var registry = Registry(
+				new StepMigration(Legacy, 0, typeof(ModernShard), 1),
+				new StepMigration(Deleted, 1, typeof(ModernShard), 5),
+				new StepMigration("Game.Removed.Other", 1, typeof(string), 1));
+
+			var exception = Assert.Throws<InvalidOperationException>(registry.Validate);
+
+			StringAssert.Contains("Gap:", exception.Message);
+			StringAssert.Contains("Overshoot:", exception.Message);
+			StringAssert.Contains("not an IDataShard class", exception.Message);
+		}
+
+		[Test]
+		public void Validate_FutureSameTypeSteps_AreRemovedWithOneWarning()
+		{
+			var registry = Registry(
+				new StepMigration(Modern, 1, typeof(ModernShard), 2),
+				new StepMigration(Modern, 2, typeof(ModernShard), 3),
+				new StepMigration(Modern, 5, typeof(ModernShard), 6));
+
+			var name = System.Text.RegularExpressions.Regex.Escape(Modern);
+			LogAssert.Expect(LogType.Warning, new System.Text.RegularExpressions.Regex(
+				$@"Ignoring migrations[\s\S]*{name} v2 -> v3[\s\S]*{name} v5 -> v6"));
+
+			Assert.DoesNotThrow(registry.Validate);
+
+			Assert.IsTrue(registry.HasMigration(Modern, 1));
+			Assert.IsFalse(registry.HasMigration(Modern, 2), "No save of this build is at v2 or later: the step must never run.");
+			Assert.IsFalse(registry.HasMigration(Modern, 5));
+
+			// Already removed, so a second check (Build() and then the SaveManager) warns nothing more.
+			registry.Validate();
+			LogAssert.NoUnexpectedReceived();
+		}
+
+		[Test]
+		public void Validate_NegativeSchemaVersionOfATarget_IsReported()
+		{
+			var registry = Registry(new StepMigration(Deleted, 1, typeof(NegativeSchemaShard), 1));
+
+			var exception = Assert.Throws<InvalidOperationException>(registry.Validate);
+
+			StringAssert.Contains("is negative", exception.Message);
+			StringAssert.Contains(nameof(NegativeSchemaShard), exception.Message);
+		}
+
+		[Test]
+		public void ShardSchema_NegativeVersion_ThrowsNamingTheType()
+		{
+			var exception = Assert.Throws<InvalidOperationException>(() => ShardSchemaHelper.GetVersion(typeof(NegativeSchemaShard)));
+
+			StringAssert.Contains(typeof(NegativeSchemaShard).FullName, exception.Message);
+
+			// Not cached: it throws again rather than answering with a stored value.
+			Assert.Throws<InvalidOperationException>(() => ShardSchemaHelper.GetVersion(typeof(NegativeSchemaShard)));
+		}
+
+		[Test]
+		public void Builder_Build_Validates()
+		{
+			var builder = new MigrationRegistryBuilder().Add(new StepMigration(Legacy, 0, typeof(ModernShard), 1));
+
+			Assert.Throws<InvalidOperationException>(() => builder.Build());
+		}
+
+		[Test]
+		public void SaveManager_Constructor_Validates()
+		{
+			var registry = Registry(new StepMigration(Modern, 1, typeof(ModernShard), 3));
+
+			Assert.Throws<InvalidOperationException>(() =>
+				new SaveManager(new UnityJsonSerializer(), new SingleFileSaveLayout(new MemoryStorage()), registry));
+		}
+
+		private static int CountOf(string text, string part)
+		{
+			var count = 0;
+
+			for (var index = text.IndexOf(part, StringComparison.Ordinal); index >= 0; index = text.IndexOf(part, index + 1, StringComparison.Ordinal))
+				count++;
+
+			return count;
+		}
+
+		#endregion
 
 		/// <summary>One edit of the stored JSON, between any two schema states.</summary>
 		private sealed class StepMigration : IShardMigration

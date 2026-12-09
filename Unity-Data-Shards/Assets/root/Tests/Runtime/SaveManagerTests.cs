@@ -268,14 +268,27 @@ namespace Saesentsessis.Persistence.Tests
 			Assert.IsTrue(threw, "A migration cycle must throw, not loop forever.");
 		});
 
-		[UnityTest]
-		public IEnumerator Migration_BrokenChain_Throws() => AsyncTest.Run(async () =>
+		[Test]
+		public void Migration_BrokenChain_IsRejectedWhenTheManagerIsBuilt()
 		{
 			var migrations = new MigrationRegistry();
 			// Chain stops at ModernShard v1, but its schema declares v2 -> broken.
 			migrations.Register(new LegacyToModernMigration(toVersion: 1));
 
+			var exception = Assert.Throws<InvalidOperationException>(() => CreateManager(out _, migrations));
+
+			StringAssert.Contains("Gap", exception.Message);
+		}
+
+		[UnityTest]
+		public IEnumerator Migration_BrokenChainRegisteredAfterTheManagerWasBuilt_ThrowsOnLoad() => AsyncTest.Run(async () =>
+		{
+			// Register() can't check (a half-registered chain has gaps), so a step added after the manager
+			// was built is still caught at load, as before 0.8.0.
+			var migrations = new MigrationRegistry();
 			using var manager = CreateManager(out _, migrations);
+			migrations.Register(new LegacyToModernMigration(toVersion: 1));
+
 			await manager.SaveAsync(Slot, new List<IDataShard> { new LegacyShard(Guid.NewGuid(), 1) });
 
 			var threw = false;

@@ -72,7 +72,8 @@ that haven't changed:
 
 ### Schema versions
 
-`[ShardSchema(version)]` gives the class a schema version (no attribute means version 0). The save stores each
+`[ShardSchema(version)]` gives the class a schema version (no attribute means version 0; a negative version throws,
+naming the type, the first time the type is saved or loaded). The save stores each
 shard type's **full name, assembly name and version**; on load:
 
 - a blob with the current version is deserialized directly;

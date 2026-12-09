@@ -56,7 +56,10 @@ read, call `EnvelopeCodec.ValidateChecksum(bytes)` first and `EnvelopeCodec.Read
 slot's header from there without asking the layout.
 
 **Reading.** Return a `SaveLayoutResult(envelope, payload, ranges)` allocated with the `allocator` you're given; the
-caller owns and disposes it. `ranges[i]` must belong to `envelope.Records[i]` (the ids are compared, and a mismatch
+caller owns and disposes it. When the payload already sits inside a buffer you read (the file, say), return
+`SaveLayoutResult(envelope, buffer, payloadOffset, payloadLength, ranges)` instead: the payload is a view into
+`buffer`, nothing is copied, and `Dispose` releases the whole buffer. A range outside `buffer` throws
+`ArgumentOutOfRangeException` in every build (the buffer stays yours then). `ranges[i]` must belong to `envelope.Records[i]` (the ids are compared, and a mismatch
 throws `SaveCorruptedException` with `CorruptedLayout`), and offsets count from the start of the returned payload. The
 shipped layouts throw `InvalidOperationException` when the slot has no save.
 

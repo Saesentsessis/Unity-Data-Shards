@@ -25,15 +25,19 @@ jobs:
         testMode: [playmode]
         # The package compiles differently under each of its two scripting defines and with or
         # without UniTask (its optional async backend): eight configurations, each its own run.
+        # The UniTask ones also install Newtonsoft (its optional serializer), so every job set runs
+        # the package both with the Newtonsoft integration compiled and tested and without it. The
+        # integration doesn't depend on the defines or the backend: a dimension of its own would only
+        # double the matrix.
         variant:
-          - { name: "task",                  defines: "",                                                                        unitask: "" }
-          - { name: "task-integrity",        defines: "ENABLE_PERSISTENCE_INTEGRITY_CHECKS",                                     unitask: "" }
-          - { name: "task-safe",             defines: "ENABLE_PERSISTENCE_SAFE_CONCURRENCY",                                     unitask: "" }
-          - { name: "task-integrity-safe",   defines: "ENABLE_PERSISTENCE_INTEGRITY_CHECKS;ENABLE_PERSISTENCE_SAFE_CONCURRENCY", unitask: "" }
-          - { name: "unitask",               defines: "",                                                                        unitask: "2.5.10" }
-          - { name: "unitask-integrity",     defines: "ENABLE_PERSISTENCE_INTEGRITY_CHECKS",                                     unitask: "2.5.10" }
-          - { name: "unitask-safe",          defines: "ENABLE_PERSISTENCE_SAFE_CONCURRENCY",                                     unitask: "2.5.10" }
-          - { name: "unitask-integrity-safe", defines: "ENABLE_PERSISTENCE_INTEGRITY_CHECKS;ENABLE_PERSISTENCE_SAFE_CONCURRENCY", unitask: "2.5.10" }
+          - { name: "task",                  defines: "",                                                                        unitask: "", newtonsoft: "" }
+          - { name: "task-integrity",        defines: "ENABLE_PERSISTENCE_INTEGRITY_CHECKS",                                     unitask: "", newtonsoft: "" }
+          - { name: "task-safe",             defines: "ENABLE_PERSISTENCE_SAFE_CONCURRENCY",                                     unitask: "", newtonsoft: "" }
+          - { name: "task-integrity-safe",   defines: "ENABLE_PERSISTENCE_INTEGRITY_CHECKS;ENABLE_PERSISTENCE_SAFE_CONCURRENCY", unitask: "", newtonsoft: "" }
+          - { name: "unitask",               defines: "",                                                                        unitask: "2.5.10", newtonsoft: "3.2.1" }
+          - { name: "unitask-integrity",     defines: "ENABLE_PERSISTENCE_INTEGRITY_CHECKS",                                     unitask: "2.5.10", newtonsoft: "3.2.1" }
+          - { name: "unitask-safe",          defines: "ENABLE_PERSISTENCE_SAFE_CONCURRENCY",                                     unitask: "2.5.10", newtonsoft: "3.2.1" }
+          - { name: "unitask-integrity-safe", defines: "ENABLE_PERSISTENCE_INTEGRITY_CHECKS;ENABLE_PERSISTENCE_SAFE_CONCURRENCY", unitask: "2.5.10", newtonsoft: "3.2.1" }
     uses: ./.github/workflows/test_unity_plugin.yml
     with:
       projectPath: ${{ matrix.config.projectPath }}
@@ -42,6 +46,7 @@ jobs:
       variant: ${{ matrix.variant.name }}
       defines: ${{ matrix.variant.defines }}
       unitaskVersion: ${{ matrix.variant.unitask }}
+      newtonsoftVersion: ${{ matrix.variant.newtonsoft }}
       platforms: '["base"]'
     secrets: inherit
 
@@ -58,8 +63,8 @@ jobs:
           - unityVersion: "6000.3.1f1"
             projectPath: "./Unity-Tests/6000.3.1f1"
         variant:
-          - { name: "task",                   defines: "",                                                                        unitask: "" }
-          - { name: "unitask-integrity-safe", defines: "ENABLE_PERSISTENCE_INTEGRITY_CHECKS;ENABLE_PERSISTENCE_SAFE_CONCURRENCY", unitask: "2.5.10" }
+          - { name: "task",                   defines: "",                                                                        unitask: "", newtonsoft: "" }
+          - { name: "unitask-integrity-safe", defines: "ENABLE_PERSISTENCE_INTEGRITY_CHECKS;ENABLE_PERSISTENCE_SAFE_CONCURRENCY", unitask: "2.5.10", newtonsoft: "3.2.1" }
     uses: ./.github/workflows/test_unity_plugin.yml
     with:
       projectPath: ${{ matrix.config.projectPath }}
@@ -68,12 +73,13 @@ jobs:
       variant: ${{ matrix.variant.name }}
       defines: ${{ matrix.variant.defines }}
       unitaskVersion: ${{ matrix.variant.unitask }}
+      newtonsoftVersion: ${{ matrix.variant.newtonsoft }}
       platforms: '["base"]'
     secrets: inherit
 
   # Tests inside a built player, on both player images. A player build per configuration would
-  # multiply the slowest job by eight, so this runs the two ends: everything on with UniTask, and
-  # the plain build most projects ship.
+  # multiply the slowest job by eight, so this runs the two ends: everything on (both defines,
+  # UniTask, Newtonsoft), and the plain build most projects ship.
   test-unity-standalone:
     strategy:
       fail-fast: false
@@ -84,8 +90,8 @@ jobs:
           - unityVersion: "6000.3.1f1"
             projectPath: "./Unity-Tests/6000.3.1f1"
         variant:
-          - { name: "task",                   defines: "",                                                                        unitask: "" }
-          - { name: "unitask-integrity-safe", defines: "ENABLE_PERSISTENCE_INTEGRITY_CHECKS;ENABLE_PERSISTENCE_SAFE_CONCURRENCY", unitask: "2.5.10" }
+          - { name: "task",                   defines: "",                                                                        unitask: "", newtonsoft: "" }
+          - { name: "unitask-integrity-safe", defines: "ENABLE_PERSISTENCE_INTEGRITY_CHECKS;ENABLE_PERSISTENCE_SAFE_CONCURRENCY", unitask: "2.5.10", newtonsoft: "3.2.1" }
     uses: ./.github/workflows/test_unity_plugin.yml
     with:
       projectPath: ${{ matrix.config.projectPath }}
@@ -94,5 +100,6 @@ jobs:
       variant: ${{ matrix.variant.name }}
       defines: ${{ matrix.variant.defines }}
       unitaskVersion: ${{ matrix.variant.unitask }}
+      newtonsoftVersion: ${{ matrix.variant.newtonsoft }}
       platforms: '["base", "windows-mono"]'
     secrets: inherit

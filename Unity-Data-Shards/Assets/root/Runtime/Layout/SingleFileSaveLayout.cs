@@ -77,7 +77,9 @@ namespace Saesentsessis.Persistence.Layout
 
 		public async SaveLayoutTask ReadAsync(string slot, Allocator allocator, CancellationToken cancellation = default)
 		{
-			var read = await _storage.TryReadAsync(slot, Allocator.Persistent, cancellation);
+			// Read in the caller's allocator: the file becomes the result's buffer and the payload a view
+			// into it, so loading copies nothing.
+			var read = await _storage.TryReadAsync(slot, allocator, cancellation);
 
 			if (!read.Found)
 				throw new InvalidOperationException($"No save found for slot '{slot}'.");
@@ -86,9 +88,11 @@ namespace Saesentsessis.Persistence.Layout
 			{
 				return Unpack(read.Data, allocator);
 			}
-			finally
+			catch
 			{
+				// On success the result owns the buffer; only a failed unpack releases it here.
 				read.Data.Dispose();
+				throw;
 			}
 		}
 
@@ -211,10 +215,8 @@ namespace Saesentsessis.Persistence.Layout
 							SaveCorruptedExceptionReason.TruncatedFile);
 				}
 
-				var payload = new NativeArray<byte>(payloadLength, allocator, NativeArrayOptions.UninitializedMemory);
-				span.Slice(offset, payloadLength).CopyTo(payload.AsSpan());
-
-				return new SaveLayoutResult(envelope, payload, ranges);
+				// No copy: the payload is the tail of the file, and the result takes the file with it.
+				return new SaveLayoutResult(envelope, data, offset, payloadLength, ranges);
 			}
 			catch
 			{
