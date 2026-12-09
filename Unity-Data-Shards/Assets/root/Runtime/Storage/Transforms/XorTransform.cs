@@ -31,10 +31,10 @@ namespace Saesentsessis.Persistence.Storage.Transforms
 	{
 		private NativeArray<byte> _pattern;
 		
-		/// <param name="pattern">Byte XORed into every position. Zero is a no-op mask.</param>
+		/// <param name="pattern">Byte XORed into every position. Must not be zero: a zero mask would store the data unmasked, so it throws <see cref="ArgumentException"/>.</param>
 		public XorTransform(byte pattern) => ConstructPattern(pattern, out _pattern);
 		
-		/// <param name="pattern">Uint XORed into every 4 positions. Zero is a no-op mask.</param>
+		/// <param name="pattern">Uint XORed into every 4 positions. Must not be zero: a zero mask would store the data unmasked, so it throws <see cref="ArgumentException"/>.</param>
 		public XorTransform(uint pattern) => ConstructPattern(pattern, out _pattern);
 		
 		public XorTransform(uint2 pattern) => ConstructPattern(pattern, out _pattern);
@@ -43,7 +43,7 @@ namespace Saesentsessis.Persistence.Storage.Transforms
 		
 		public XorTransform(uint4 pattern) => ConstructPattern(pattern, out _pattern);
 		
-		/// <param name="pattern">Int XORed into every 4 positions. Zero is a no-op mask.</param>
+		/// <param name="pattern">Int XORed into every 4 positions. Must not be zero: a zero mask would store the data unmasked, so it throws <see cref="ArgumentException"/>.</param>
 		public XorTransform(int pattern) => ConstructPattern(pattern, out _pattern);
 		
 		public XorTransform(int2 pattern) => ConstructPattern(pattern, out _pattern);
@@ -52,17 +52,17 @@ namespace Saesentsessis.Persistence.Storage.Transforms
 		
 		public XorTransform(int4 pattern) => ConstructPattern(pattern, out _pattern);
 
-		/// <param name="pattern">Long XORed into every 8 positions. Zero is a no-op mask.</param>
+		/// <param name="pattern">Long XORed into every 8 positions. Must not be zero: a zero mask would store the data unmasked, so it throws <see cref="ArgumentException"/>.</param>
 		public XorTransform(long pattern) => ConstructPattern(pattern, out _pattern);
 		
-		/// <param name="pattern">Ulong XORed into every 8 positions. Zero is a no-op mask.</param>
+		/// <param name="pattern">Ulong XORed into every 8 positions. Must not be zero: a zero mask would store the data unmasked, so it throws <see cref="ArgumentException"/>.</param>
 		public XorTransform(ulong pattern) => ConstructPattern(pattern, out _pattern);
 		
 		public XorTransform(v128 pattern) => ConstructPattern(pattern, out _pattern);
 		
 		public XorTransform(v256 pattern) => ConstructPattern(pattern, out _pattern);
 
-		/// <param name="pattern">Byte array XORed into every N positions. Empty or zeroed-out span is a no-op mask.</param>
+		/// <param name="pattern">Byte array XORed into every N positions. Must not be empty or all zero: that would store the data unmasked, so it throws <see cref="ArgumentException"/>.</param>
 		public XorTransform(ReadOnlySpan<byte> pattern)
 		{
 			if (pattern.Length == 0 || IsZeroedOut(pattern))

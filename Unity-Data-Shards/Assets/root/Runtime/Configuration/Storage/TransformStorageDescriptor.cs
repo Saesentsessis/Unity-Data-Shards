@@ -1,5 +1,4 @@
 using System;
-using System.Linq;
 using Saesentsessis.Persistence.Attributes;
 using Saesentsessis.Persistence.Core;
 using Saesentsessis.Persistence.Storage;
@@ -46,11 +45,38 @@ namespace Saesentsessis.Persistence.Configuration.Storage
 				throw new InvalidOperationException(
 					$"[{nameof(TransformStorageDescriptor)}] No inner storage configured.");
 
-			var built = transforms == null
-				? Array.Empty<IStorageTransform>()
-				: transforms.Select(static transform => transform.Create()).ToArray();
+			var count = transforms?.Length ?? 0;
 
-			return new TransformStorage(inner.Create(), built);
+			// Checked before anything is built, so an empty entry costs nothing to report.
+			for (var i = 0; i < count; i++)
+				if (transforms[i] == null)
+					throw new InvalidOperationException(
+						$"[{nameof(TransformStorageDescriptor)}] Transform {i} of {count} is empty. Pick a transform " +
+						"or remove the entry.");
+
+			var built = count == 0 ? Array.Empty<IStorageTransform>() : new IStorageTransform[count];
+			IStorage storage;
+
+			try
+			{
+				for (var i = 0; i < count; i++)
+					built[i] = transforms[i].Create();
+
+				storage = inner.Create();
+			}
+			catch
+			{
+				// Nothing owns these yet: the storage that would have released them was never built.
+				// Transforms such as AES and XOR hold native memory, so they are released here.
+				foreach (var transform in built)
+					if (transform is IDisposable disposable)
+						disposable.Dispose();
+
+				throw;
+			}
+
+			// From here the storage owns the chain; its constructor releases everything if it throws.
+			return new TransformStorage(storage, built);
 		}
 	}
 }

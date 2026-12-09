@@ -5,6 +5,42 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.1] - 2026-12-09
+
+### Changed
+
+- `MultiFileSaveLayout` refuses a slot name whose last `/`-separated segment is exactly 32 hex characters (`ArgumentException` on save): that is what a shard file's key looks like, so such a slot could not be told apart from another slot's shard file. Any other name, `/` included, works.
+- `XorTransformDescriptor.Create()` with an empty or all-zero pattern throws `InvalidOperationException` naming the Pattern field, instead of the constructor's `ArgumentException`.
+- `SaveManager`'s constructors throw `ArgumentNullException` for a null serializer or layout. A null layout used to fail inside the pipeline's constructor, and a null serializer only on the first save.
+
+### Fixed
+
+- **`TransformStorage` corrupted overlapping saves.** It ran every write through one pair of buffers and kept the result in them until the inner storage finished writing, so a save to another slot meanwhile overwrote it: the first file got the second save's bytes, or, when the buffer had to grow, the in-flight write read freed memory. `SaveManager` allows saves to different slots at the same time. The buffers are now pooled per write; a stream of saves that never overlap still reuses one pair and allocates nothing.
+- **`MultiFileSaveLayout` left shard files behind for good.** A layout only knew the files of slots it had read or written in the session, so writing over a slot without loading it first (a new game into an old slot) kept the old game's files forever, and `DeleteAsync` deleted only the files the current envelope listed (none, when that envelope was corrupted or missing). The first save of an unseen slot now reads its previous envelope once and sweeps what the new save dropped, and `DeleteAsync` removes every shard file of the slot when the storage can list its keys (every shipped storage can). With Cloud Save, those files counted against the player's file cap.
+- **`MultiFileSaveLayout` listed a slot named `saves/slot-1` as `saves`**: it cut keys at the first `/`. A key is now a shard file only when its last segment is 32 hex characters.
+- **WebGL: every save with a background serializer (the default `UnityJsonSerializer` included) never completed.** The pipeline hopped to the thread pool to serialize, and on a single-threaded page that hop never came back. It now serializes inline on WebGL.
+- **WebGL: a pinned root under `/idbfs/` could not be loaded or saved durably.** Unity (2022.3 and 6) mounts IndexedDB storage on the whole `/idbfs` folder and loads it at startup; the package mounted a second one inside it for the pinned root, which made every IndexedDB sync fail ("IDBFS populate failed … FS error"). A root that is already inside an IndexedDB mount is now left on it. Checked in WebGL builds on Unity 2022.3.62f3 and 6000.0.85f2: a save written on one visit is found by `ExistsAsync` and by slot listing as the first call on the next.
+- **WebGL, pinned root: `FileStorage.ExistsAsync` and slot listing saw an empty folder** on a fresh page until a read, write or delete had loaded it from IndexedDB, so a "Continue" button reported no save. Both now load the folder first.
+- `FileStorage.DeleteAsync` threw `DirectoryNotFoundException` for a key whose folder doesn't exist (Mono's `File.Delete` throws for a missing folder). It is a no-op now, as `IStorage` specifies.
+- `TransformStorageDescriptor.Create()` leaked the transforms it had built (AES and XOR hold native memory) when a later transform or the inner storage failed to build, and threw `NullReferenceException` for an empty entry. It now checks for empty entries before building anything and releases what it built on failure.
+- The Cloud Save integration was enabled from Cloud Save 2.0.0, but it needs 3.0.0 (`Files.Player`, `SaveAsync` with a `Stream`); with 2.x installed the project failed to compile. It is now enabled from 3.0.0.
+- **Installing the package broke compilation in a project without the Test Framework.** The package's EditMode test assembly lacked the `UNITY_INCLUDE_TESTS` constraint its runtime test assembly has, so Unity compiled it in every project and failed on the missing NUnit reference.
+- Samples: the protobuf-net serializer read its registered-types set outside its lock while another thread could be adding to it.
+
+### Documentation
+
+- **Corrected:**
+  - `XorTransform` and `XorTransformDescriptor` said an empty or all-zero pattern masks nothing; it throws.
+  - `AesCbcHmacTransformDescriptor` said `TransformStorage` doesn't dispose the transform; it does.
+  - PlayerPrefs listing messages named only Windows and Android (macOS and Linux readers exist), and `SaveSlotBrowser.CanList`, `IListableStorage` and the Save Viewer implied PlayerPrefs can't list.
+  - The Save Viewer described an unreadable slot (I/O or decryption failure) as a failed checksum.
+  - `FileStorageDescriptor` said a relative root resolves against the Unity installation in the editor; it is the project folder.
+  - `EnvelopeCodec.Write` said it writes the checksum as zero.
+  - Sample READMEs: the LZ4 and Zstd namespaces, the System.Text.Json default options (they keep private `[SerializeField]` fields; your own options replace them entirely) and the protobuf-net member rules.
+- **Added:** a reference page per type in the package's `Documentation~` folder (`SaveManager`, `IDataShard`, `ShardStore`, `SerializableGuid`, serializers, both layouts and custom layouts, `FileStorage`, `PlayerPrefsStorage`, `CloudSaveStorage`, `TransformStorage` and the transforms, custom storages, migrations, the import pipeline, `SaveSlotBrowser`, the Save Viewer, descriptors), plus a technical deep dive and a performance page. The README keeps the overview, Quick Start and installation, and links each type to its page from the Key Types tables.
+- **Added:** how to save structs: wrap them in one class shard that indexes them by their own ids (`IDataShard` page, "Saving structs"), with what that costs.
+- `package.json` now carries `documentationUrl`, `changelogUrl` and `licensesUrl`.
+
 ## [0.7.0] - 2026-12-08
 
 ### Changed

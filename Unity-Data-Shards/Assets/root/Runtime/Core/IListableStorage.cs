@@ -14,8 +14,9 @@ namespace Saesentsessis.Persistence.Core
 	/// <remarks>
 	/// <para>
 	/// Deliberately separate from <see cref="IStorage"/>. Folding enumeration into that interface
-	/// would break every existing implementation, and not every medium can enumerate — PlayerPrefs
-	/// exposes no key listing at all. Detect the capability instead:
+	/// would break every existing implementation, and not every medium can enumerate: PlayerPrefs, for
+	/// one, has no listing API (<c>PlayerPrefsStorage</c> reads Unity's own store instead, and only on
+	/// some platforms). Detect the capability instead:
 	/// </para>
 	/// <code>
 	/// if (storage is IListableStorage listable)

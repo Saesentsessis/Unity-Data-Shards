@@ -53,6 +53,9 @@ namespace Saesentsessis.Persistence
 
 		public SaveManager(ISerializer serializer, ISaveLayout layout, MigrationRegistry migrations = null)
 		{
+			// Never [Conditional]: caller input. Unchecked, a null layout fails inside the pipeline's
+			// constructor and a null serializer only on the first save.
+			ThrowIfNull(serializer, layout);
 			_pipeline = new UnmanagedPipeline(serializer, layout);
 			_migrations = migrations;
 			migrations?.BindSerializer(serializer);
@@ -60,6 +63,7 @@ namespace Saesentsessis.Persistence
 
 		public SaveManager(ISerializer serializer, IManagedSaveLayout layout, MigrationRegistry migrations = null)
 		{
+			ThrowIfNull(serializer, layout);
 			_pipeline = new ManagedPipeline(serializer, layout);
 			_migrations = migrations;
 			migrations?.BindSerializer(serializer);
@@ -318,7 +322,8 @@ namespace Saesentsessis.Persistence
 		// A layout that cannot report its membership is assumed to hold nothing, which is safe but
 		// costs a full write on every save — silently, and only for layouts outside this package.
 		// Trusting it instead would trade that cost for saves that fail to load, so the choice is
-		// made for correctness and announced once, while the author can still act on it.
+		// made for correctness and announced each time a manager is built over such a layout (in the
+		// editor and development builds), while the author can still act on it.
 		[Conditional("UNITY_EDITOR"), Conditional("DEVELOPMENT_BUILD")]
 		private static void WarnIfIncrementalWithoutMembership(object layout, bool requiresFullSnapshot)
 		{
@@ -630,7 +635,7 @@ namespace Saesentsessis.Persistence
 			public async TaskType SaveAsync(string slot, SaveEnvelope envelope, IReadOnlyList<IDataShard> shards,
 				NativeBitArray snapshot, int blobCount, CancellationToken cancellation)
 			{
-				var background = _serializer.SupportsBackgroundSerialization;
+				var background = _serializer.SupportsBackgroundSerialization && PersistenceTask.HasThreadPool;
 
 				// Space the layout wants in front of the data, asked for before anything is
 				// serialized so the shards can be written into their final position. This is what
@@ -710,7 +715,7 @@ namespace Saesentsessis.Persistence
 				try
 				{
 					ResolveTypes(result.Envelope, migrations, out var types, out var currentVersions, out var needsMigration);
-					var background = _serializer.SupportsBackgroundSerialization;
+					var background = _serializer.SupportsBackgroundSerialization && PersistenceTask.HasThreadPool;
 
 					try
 					{
@@ -807,7 +812,7 @@ namespace Saesentsessis.Persistence
 			public async TaskType SaveAsync(string slot, SaveEnvelope envelope, IReadOnlyList<IDataShard> shards,
 				NativeBitArray snapshot, int blobCount, CancellationToken cancellation)
 			{
-				var background = _serializer.SupportsBackgroundSerialization;
+				var background = _serializer.SupportsBackgroundSerialization && PersistenceTask.HasThreadPool;
 				var capacity = ArenaCapacity(slot, blobCount);
 
 				var arena = new PooledArrayBufferWriter(capacity);
@@ -845,7 +850,7 @@ namespace Saesentsessis.Persistence
 				try
 				{
 					ResolveTypes(result.Envelope, migrations, out var types, out var currentVersions, out var needsMigration);
-					var background = _serializer.SupportsBackgroundSerialization;
+					var background = _serializer.SupportsBackgroundSerialization && PersistenceTask.HasThreadPool;
 
 					try
 					{
@@ -999,6 +1004,15 @@ namespace Saesentsessis.Persistence
 			{
 				UnityEngine.Debug.LogException(exception);
 			}
+		}
+
+		private static void ThrowIfNull(ISerializer serializer, object layout)
+		{
+			if (serializer == null)
+				throw new ArgumentNullException(nameof(serializer));
+
+			if (layout == null)
+				throw new ArgumentNullException(nameof(layout));
 		}
 
 		// Never [Conditional]: a call on a disposed manager is caller input on a public entry point.

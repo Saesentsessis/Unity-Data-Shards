@@ -72,8 +72,9 @@ namespace Saesentsessis.Persistence
 		}
 
 		/// <summary>
-		/// Whether <see cref="PopulateAsync"/> is usable. False when the storage cannot enumerate —
-		/// PlayerPrefs, or a custom backend that has not opted in.
+		/// Whether <see cref="PopulateAsync"/> is usable. False when the storage does not implement
+		/// <see cref="IListableStorage"/>, which is a custom backend that has not opted in: every
+		/// storage this package ships can list (<c>PlayerPrefsStorage</c> only on some platforms).
 		/// </summary>
 		/// <remarks>
 		/// A decorator reports true by forwarding, so this can still be true while the call fails on

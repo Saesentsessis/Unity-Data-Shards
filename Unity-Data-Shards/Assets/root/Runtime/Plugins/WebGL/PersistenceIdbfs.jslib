@@ -26,6 +26,14 @@ mergeInto(LibraryManager.library, {
                 try { FS.mkdir(walked); } catch (e) { }
             }
 
+            // Unity 6 mounts IDBFS on the whole /idbfs folder and populates it before the first
+            // frame, so a pinned root under it is already persisted and already loaded. A second
+            // IDBFS mounted inside the first makes every FS.syncfs fail ("FS error"): nothing to do.
+            if (FS.lookupPath(path, { follow: true }).node.mount.type === IDBFS) {
+                {{{ makeDynCall('vii', 'callback') }}}(token, 0);
+                return;
+            }
+
             FS.mount(IDBFS, {}, path);
         } catch (e) {
             console.error('[Persistence] IDBFS mount failed for ' + path + ': ' + e);

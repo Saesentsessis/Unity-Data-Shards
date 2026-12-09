@@ -4,7 +4,8 @@ namespace Saesentsessis.Persistence.Core
 {
 	/// <summary>
 	/// Atomic unit of save data identified by a stable GUID.
-	/// Implementations must be reference types (structs are rejected by ShardStore).
+	/// Implementations must be reference types: a struct is boxed, so dirty tracking and loading act on a copy.
+	/// <c>ShardStore</c> rejects one when <c>ENABLE_PERSISTENCE_INTEGRITY_CHECKS</c> is defined.
 	/// </summary>
 	public interface IDataShard : IEquatable<IDataShard>
 	{

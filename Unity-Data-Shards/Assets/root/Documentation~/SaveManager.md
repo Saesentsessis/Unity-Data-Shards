@@ -1,0 +1,231 @@
+# Save Manager
+
+Class: `SaveManager` (namespace `Saesentsessis.Persistence`), created with its constructor or with `SaveManagerBuilder`
+
+The entry point of the package. A manager saves a set of shards into a slot, loads them back, checks whether a slot
+exists and deletes it. It holds one serializer, one layout (which holds the storage) and optionally a migration
+registry, and it owns all of them.
+
+## Overview
+
+A manager joins three parts: a [serializer](Serializers.md) turns each shard into bytes, a layout
+([Single File](SingleFileSaveLayout.md) or [Multi File](MultiFileSaveLayout.md)) arranges those bytes into storage
+keys, and a storage ([FileStorage](FileStorage.md), [PlayerPrefsStorage](PlayerPrefsStorage.md),
+[CloudSaveStorage](CloudSaveStorage.md)) writes the keys to a medium.
+
+```csharp
+using System;
+using Saesentsessis.Persistence;
+using Saesentsessis.Persistence.Layout;
+using Saesentsessis.Persistence.Serialization;
+using Saesentsessis.Persistence.Storage;
+
+var storage = new FileStorage();                    // Application.persistentDataPath
+var layout  = new SingleFileSaveLayout(storage);    // one checksummed file per slot
+var manager = new SaveManager(new UnityJsonSerializer(), layout);
+
+var playerId = SerializableGuidExtensions.Compute("player");
+
+var store = new ShardStore();
+store.Add(new PlayerShard(playerId) { level = 3, health = 87.5f });
+
+await manager.SaveAsync("slot-1", store);
+
+var loaded = await manager.LoadAsStoreAsync("slot-1");
+loaded.TryGet<PlayerShard>(playerId, out var player);
+```
+
+`PlayerShard` is the shard from [Data Shard](IDataShard.md). A slot is any non-empty string; the layout and storage
+decide what it becomes on the medium (a file name, a PlayerPrefs key, a cloud file).
+
+- **Create one manager per configuration and keep it.** The manager caches per slot: the save envelope (type table
+  and records), a buffer of blob ranges and the size of the last save, so repeated saves of the same slot allocate
+  little. A new manager per save throws that away.
+- **The manager owns the chain.** Disposing it disposes the layout, which disposes its storage, which (for a
+  [TransformStorage](TransformStorage.md)) disposes its transforms. Don't share a layout or storage between managers.
+- **Pass a `ShardStore` when you can.** `SaveAsync` takes any `IReadOnlyList<IDataShard>`, but only a
+  [ShardStore](ShardStore.md) guarantees unique ids and lets the manager reuse the cached envelope (see
+  [The envelope cache](#the-envelope-cache)).
+- **The calls are asynchronous.** They return `UniTask` when [UniTask](https://github.com/Cysharp/UniTask) is
+  installed and `Task` otherwise; nothing needs configuring. Call them from the main thread.
+
+> [!WARNING]
+> **Don't change a shard while it is being saved.** With a serializer that runs on the thread pool (both built-in ones
+> do), shards are read there while `SaveAsync` is in flight. A change made meanwhile is a data race, and its dirty
+> flag is lost when the save clears the flags it captured.
+
+## Scripting
+
+| Member                                                                   | Description                                                                                                                                                 |
+|--------------------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `SaveManager(ISerializer, ISaveLayout, MigrationRegistry = null)`        | Creates a manager over a native-memory layout (both shipped layouts). The registry, when given, is bound to the serializer.                                 |
+| `SaveManager(ISerializer, IManagedSaveLayout, MigrationRegistry = null)` | Creates a manager over a managed-memory layout. No such layout ships yet (see [Managed layouts](#managed-layouts)).                                         |
+| `SaveAsync(slot, shards, cancellation)`                                  | Serializes the shards that need writing and commits them to the slot. Clears the dirty flags of the shards it wrote, once the write succeeded.              |
+| `LoadAsync(slot, cancellation)`                                          | Reads the slot, migrates old blobs and returns the shards as an `IReadOnlyList<IDataShard>`, in the order they were saved. Every loaded shard starts clean. |
+| `LoadAsStoreAsync(slot, cancellation)`                                   | Extension: `LoadAsync` wrapped in a new [ShardStore](ShardStore.md).                                                                                        |
+| `ExistsAsync(slot, cancellation)`                                        | Whether the slot holds a save.                                                                                                                              |
+| `DeleteAsync(slot, cancellation)`                                        | Deletes the slot and drops what the manager cached for it. Deleting a missing slot does nothing.                                                            |
+| `ImportAsync(pipeline, slot, overwrite, cancellation)`                   | Extension: runs a [ShardImportPipeline](ShardImportPipeline.md) and saves its shards into the slot, unless the slot already holds a save.                   |
+| `Dispose()`                                                              | Releases the manager and the whole chain under it. Deferred while operations are in flight (see [Disposing](#disposing)).                                   |
+
+`AsShardStore()` (an extension on `IReadOnlyList<IDataShard>`) wraps any shard list in a `ShardStore`, and returns
+the list itself when it already is one.
+
+### SaveManagerBuilder
+
+A fluent alternative to the constructors. It takes a migration registry or a `MigrationRegistryBuilder`, and picks the
+constructor that matches the layout.
+
+```csharp
+var manager = new SaveManagerBuilder()
+    .WithSerializer(new UnityJsonSerializer())
+    .WithLayout(new SingleFileSaveLayout(new FileStorage()))
+    .WithMigrations(new MigrationRegistryBuilder()
+        .Add(new PlayerV1ToV2()))
+    .Build();
+```
+
+| Member                                                                           | Description                                                                                                                                              |
+|----------------------------------------------------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `WithSerializer(ISerializer)`                                                    | Sets the serializer. Required.                                                                                                                           |
+| `WithLayout(ISaveLayout)` / `WithLayout(IManagedSaveLayout)`                     | Sets the layout. Required; the last call wins.                                                                                                           |
+| `WithMigrations(MigrationRegistry)` / `WithMigrations(MigrationRegistryBuilder)` | Sets the [migrations](Migrations.md), ready or as a builder. Optional; the last call wins.                                                               |
+| `Build()`                                                                        | Builds the registry (when a builder was given) and creates the manager. Throws `InvalidOperationException` when the serializer or the layout is missing. |
+
+The builder checks for a missing serializer or layout; the constructors don't, so prefer the builder when the parts
+come from configuration.
+
+## Saving
+
+`SaveAsync` decides which shards to write the moment it is called, before anything is awaited:
+
+- **A layout that writes the whole slot** ([Single File](SingleFileSaveLayout.md), `RequiresFullSnapshot` is `true`)
+  gets every shard.
+- **A layout that writes shards separately** ([Multi File](MultiFileSaveLayout.md)) gets every shard whose `IsDirty`
+  is `true`, **plus every clean shard whose blob the layout doesn't hold yet**. The second part covers a shard that
+  was removed and added back unmodified, and a slot loaded and then saved under another name: in both cases the shard
+  is clean but its blob isn't there.
+
+After the write succeeds the manager calls `ClearDirty()` on exactly the shards it wrote. A save that fails or is
+cancelled clears nothing, so the next save writes those shards again.
+
+> [!NOTE]
+> A layout that writes per shard but doesn't implement `IIncrementalSaveLayout` can't tell the manager which blobs it
+> holds, so the manager writes every shard on every save, and says so once with a warning in the Editor and in
+> development builds. See [Custom Layouts](CustomLayouts.md).
+
+### The envelope cache
+
+Every save starts with an envelope: the list of shard types (full name, assembly, schema version) and one record per
+shard (id and type). Building it means a pass over all shards and a dictionary lookup per type.
+
+When `SaveAsync` gets a `ShardStore`, the manager keeps the envelope per slot and reuses it while the same store
+instance is saved to that slot and its `Generation` hasn't changed, so an incremental save of one dirty shard skips
+the pass. Adding, removing or clearing shards changes `Generation` and rebuilds the envelope on the next save. The
+store is held weakly: the cache never keeps a store alive. Any other list gets a new envelope on every save.
+
+### Memory
+
+Each save serializes every captured shard into one native buffer (the arena), sized from the slot's previous save
+(16 KB at least), so a steady stream of saves of one slot doesn't regrow it. Layouts declare the room they need in
+front of the data, and the shards are written straight into their final position; the shipped layouts don't copy the
+payload. The arena is freed when the save returns. Details: [Technical Deep Dive](TechnicalDeepDive.md) and
+[Performance](Performance.md).
+
+## Loading
+
+`LoadAsync` reads the slot through the layout, checks it, and deserializes every shard:
+
+- a blob with the shard class's current schema version is deserialized directly;
+- a blob with an older version goes through the [migrations](Migrations.md) registered for its stored type name and
+  version, even when the class with that name no longer exists;
+- a blob with a newer version than the class throws (an older build can't read what a newer one wrote).
+
+The result is a new set of shard instances every time. To query it by id, wrap it with `AsShardStore()` or call
+`LoadAsStoreAsync`. Keep using the loaded store for later saves: saving the same store instance is what lets the
+manager reuse its cached envelope.
+
+| Failure                                                 | Exception                                                |
+|---------------------------------------------------------|----------------------------------------------------------|
+| Null serializer or layout (constructor)                 | `ArgumentNullException`                                  |
+| Null or empty slot (every call)                         | `ArgumentNullException`                                  |
+| The manager was disposed (every call)                   | `ObjectDisposedException`                                |
+| The slot holds no save                                  | `InvalidOperationException` ("No save found for slot …") |
+| Checksum mismatch, truncated data, a missing shard file | `SaveCorruptedException`, with a `Reason`                |
+| A stored type that can't be resolved                    | `InvalidOperationException`                              |
+| A stored type that doesn't implement `IDataShard`       | `SecurityException`                                      |
+| A blob newer than the class's `[ShardSchema]` version   | `InvalidOperationException`                              |
+| The token was cancelled                                 | `OperationCanceledException`                             |
+
+Use `ExistsAsync` first when a missing slot is normal (a first launch, say).
+
+## Threading
+
+When the serializer reports `SupportsBackgroundSerialization` (both built-in serializers do), the manager moves
+serialization and deserialization, migrations included, to the thread pool and returns to the main thread before it
+calls the layout and storage, also when the work failed or was cancelled. Serializers that return `false` run on the
+calling thread.
+
+The asynchronous backend is chosen at compile time: with UniTask installed (the `PERSISTENCE_HAS_UNITASK` define is set
+by the package) every call returns `UniTask` / `UniTask<T>`; without it, `Task` / `Task<T>`, and a dispatcher driven by
+the PlayerLoop (and by `EditorApplication.update` in the Editor) brings work back to the main thread. Code that only
+awaits the calls compiles against either.
+
+## Concurrency
+
+**One operation per slot at a time.** The buffers under a save are single-use, so starting a second `SaveAsync`,
+`LoadAsync` or `DeleteAsync` on a slot before the first one finished breaks the manager's contract. Different slots may
+run at the same time. What a broken contract does depends on two scripting defines, toggled from
+**Tools > Saesentsessis > Persistence** (both are switched on the first time the package loads in a project):
+
+| Define                                     | Overlapping operations on one slot                                          |
+|--------------------------------------------|-----------------------------------------------------------------------------|
+| `ENABLE_PERSISTENCE_SAFE_CONCURRENCY`      | Wait for each other: the manager holds a real lock per slot.                |
+| `ENABLE_PERSISTENCE_INTEGRITY_CHECKS` only | The second one throws `InvalidOperationException` at once, naming the slot. |
+| Neither                                    | Nothing checks; the overlap corrupts the slot's state.                      |
+
+The simplest rule that works in every build: await each save before starting the next one for the same slot. Two
+processes writing one save directory are not protected against.
+
+## Disposing
+
+`Dispose()` releases the cached envelopes, the per-slot buffers and the chain under the manager: layout, storage,
+transforms.
+
+- **It is safe while operations are running**, which is what happens when play mode stops or a scene unloads during a
+  save. Running saves, loads and deletes finish on the resources they started with, and the release happens when the
+  last of them returns. That release runs on the main thread (a storage's `Dispose` may call main-thread-only APIs such
+  as `PlayerPrefs.Save`), and an exception from it is logged instead of failing the operation that just finished.
+- **With nothing in flight** the release happens at once, and an exception from it reaches the caller.
+- **After `Dispose`** every call throws `ObjectDisposedException`. Calling `Dispose` again does nothing.
+
+```csharp
+public sealed class SaveService : MonoBehaviour
+{
+    private SaveManager _manager;
+
+    private void Awake()
+    {
+        _manager = new SaveManager(new UnityJsonSerializer(),
+            new SingleFileSaveLayout(new FileStorage()));
+    }
+
+    private void OnDestroy() => _manager.Dispose();
+}
+```
+
+Disposing the manager doesn't dispose the shards; a [ShardStore](ShardStore.md) does that for shards that implement
+`IDisposable`.
+
+## Migrations
+
+The registry passed to the constructor (or to `SaveManagerBuilder.WithMigrations`) is bound to the manager's
+serializer, so [typed migrations](Migrations.md) can deserialize and reserialize through it. A registry holds one
+serializer: give each manager its own registry when two managers use different serializers.
+
+## Managed layouts
+
+`IManagedSaveLayout` and `IManagedStorage` are the managed-memory counterparts of `ISaveLayout` and `IStorage`, for
+media that can't take native memory. The manager runs a pipeline for them (a pooled `byte[]` arena instead of a native
+one), but **no implementation ships yet**: choosing that path means writing both a layout and a storage yourself, and
+the managed layout gets no header or blob reservations. Stay on the native path unless a backend forces it.

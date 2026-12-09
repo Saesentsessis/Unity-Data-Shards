@@ -28,7 +28,7 @@ bytes themselves cost you — `CloudSaveStorage` uploads, or saves measured in m
 
 ```csharp
 using Saesentsessis.Persistence.Storage;
-using Saesentsessis.Persistence.Storage.Zstd;
+using Saesentsessis.Persistence.Storage.Transforms.Zstd;
 
 var storage = new TransformStorage(new FileStorage(), new ZstdTransform());
 var manager = new SaveManager(new UnityJsonSerializer(), new SingleFileSaveLayout(storage));

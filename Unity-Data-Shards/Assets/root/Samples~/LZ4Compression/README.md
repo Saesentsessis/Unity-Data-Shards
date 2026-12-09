@@ -21,7 +21,7 @@ stack, so it carries none of that path's IL2CPP risk.
 ```csharp
 using K4os.Compression.LZ4;
 using Saesentsessis.Persistence.Storage;
-using Saesentsessis.Persistence.Storage.LZ4;
+using Saesentsessis.Persistence.Storage.Transforms.LZ4;
 
 var storage = new TransformStorage(new FileStorage(), new LZ4Transform());
 var manager = new SaveManager(new UnityJsonSerializer(), new SingleFileSaveLayout(storage));

@@ -6,13 +6,61 @@ using NUnit.Framework;
 using Saesentsessis.Persistence.Core;
 using Saesentsessis.Persistence.Layout;
 using Saesentsessis.Persistence.Serialization;
+using Unity.Collections;
 using UnityEngine.TestTools;
+#if PERSISTENCE_HAS_UNITASK
+using TaskType = Cysharp.Threading.Tasks.UniTask;
+using BoolTask = Cysharp.Threading.Tasks.UniTask<bool>;
+using StorageReadTask = Cysharp.Threading.Tasks.UniTask<Saesentsessis.Persistence.Core.StorageReadResult>;
+#else
+using TaskType = System.Threading.Tasks.Task;
+using BoolTask = System.Threading.Tasks.Task<bool>;
+using StorageReadTask = System.Threading.Tasks.Task<Saesentsessis.Persistence.Core.StorageReadResult>;
+#endif
 
 namespace Saesentsessis.Persistence.Tests
 {
 	public class MultiFileLayoutTests
 	{
 		private const string Slot = "multi-slot";
+		private const string ShardHex = "0123456789abcdef0123456789abcdef";
+
+		/// <summary>Forwards to a <see cref="MemoryStorage"/> but cannot list, like most custom storages.</summary>
+		private sealed class UnlistableStorage : IStorage
+		{
+			public readonly MemoryStorage Inner = new();
+
+			public StorageReadTask TryReadAsync(string key, Allocator allocator, System.Threading.CancellationToken cancellation = default)
+				=> Inner.TryReadAsync(key, allocator, cancellation);
+
+			public TaskType WriteAsync(string key, NativeArray<byte> data, System.Threading.CancellationToken cancellation = default)
+				=> Inner.WriteAsync(key, data, cancellation);
+
+			public BoolTask ExistsAsync(string key, System.Threading.CancellationToken cancellation = default)
+				=> Inner.ExistsAsync(key, cancellation);
+
+			public TaskType DeleteAsync(string key, System.Threading.CancellationToken cancellation = default)
+				=> Inner.DeleteAsync(key, cancellation);
+
+			public void Dispose() { }
+		}
+
+		/// <summary>Every key mapped to its slot through the layout, as a listing does.</summary>
+		private static HashSet<string> SlotsOf(ISlotKeyMapper mapper, MemoryStorage storage)
+		{
+			var slots = new HashSet<string>();
+
+			foreach (var key in storage.Data.Keys)
+			{
+				Assert.IsTrue(mapper.TryGetSlot(key.AsSpan(), out var slot));
+				slots.Add(slot.ToString());
+			}
+
+			return slots;
+		}
+
+		/// <summary>Flips one byte inside the stored envelope, past its checksum, so it no longer decodes.</summary>
+		private static void CorruptEnvelope(MemoryStorage storage, string slot) => storage.Data[slot][12] ^= 0xFF;
 
 		private static SaveManager CreateManager(out MemoryStorage storage)
 		{
@@ -276,6 +324,152 @@ namespace Saesentsessis.Persistence.Tests
 			Assert.AreEqual(12, storage.WriteCounts.Values.Sum(),
 				"Membership is known now: one dirty file + the envelope.");
 		});
+
+		#region Files left from before this session (0.7.1)
+
+		[UnityTest]
+		public IEnumerator NewGameOverAnOldSlot_WithoutLoading_DeletesTheOldGamesFiles() => AsyncTest.Run(async () =>
+		{
+			using (var oldSession = CreateManager(out var storage))
+			{
+				await oldSession.SaveAsync(Slot, CreateShards(5));
+
+				// A later session that never loads the slot and writes a different game into it.
+				using var newSession = new SaveManager(new UnityJsonSerializer(), new MultiFileSaveLayout(storage));
+				var newGame = CreateShards(3);
+				await newSession.SaveAsync(Slot, newGame);
+
+				Assert.AreEqual(3, ShardKeys(storage).Count, "Only the new game's shard files may remain.");
+				Assert.AreEqual(4, storage.Data.Count, "3 shard files + the envelope; the old game's 5 files must be gone.");
+
+				var loaded = (await newSession.LoadAsync(Slot)).AsShardStore();
+				Assert.AreEqual(3, loaded.Count);
+			}
+		});
+
+		[UnityTest]
+		public IEnumerator FirstSaveOfAnUnseenSlot_ReadsItsEnvelopeOnce() => AsyncTest.Run(async () =>
+		{
+			using var first = CreateManager(out var storage);
+			var store = CreateShards(3);
+			await first.SaveAsync(Slot, store);
+
+			using var second = new SaveManager(new UnityJsonSerializer(), new MultiFileSaveLayout(storage));
+			storage.ReadCounts.Clear();
+
+			for (var i = 0; i < 3; i++)
+			{
+				((TestShard)store[0]).MarkDirty();
+				await second.SaveAsync(Slot, store);
+			}
+
+			Assert.AreEqual(1, storage.ReadCounts.GetValueOrDefault(Slot),
+				"The previous envelope is read on the first save only; the membership is known after that.");
+			Assert.AreEqual(1, storage.ReadCounts.Count, "No shard file is read to save.");
+		});
+
+		[UnityTest]
+		public IEnumerator FirstSaveOverAnUnreadableEnvelope_StillSaves() => AsyncTest.Run(async () =>
+		{
+			using var first = CreateManager(out var storage);
+			await first.SaveAsync(Slot, CreateShards(4));
+			CorruptEnvelope(storage, Slot);
+
+			using var second = new SaveManager(new UnityJsonSerializer(), new MultiFileSaveLayout(storage));
+			await second.SaveAsync(Slot, CreateShards(2));
+
+			Assert.AreEqual(2, (await second.LoadAsync(Slot)).Count,
+				"A broken previous envelope only means nothing to diff against, never a failed save.");
+		});
+
+		[UnityTest]
+		public IEnumerator Delete_WithACorruptedEnvelope_RemovesEveryShardFile() => AsyncTest.Run(async () =>
+		{
+			using var first = CreateManager(out var storage);
+			await first.SaveAsync(Slot, CreateShards(4));
+			CorruptEnvelope(storage, Slot);
+
+			using var second = new SaveManager(new UnityJsonSerializer(), new MultiFileSaveLayout(storage));
+			await second.DeleteAsync(Slot);
+
+			Assert.AreEqual(0, storage.Data.Count, "The envelope can't list its shards, so the listing must.");
+		});
+
+		[UnityTest]
+		public IEnumerator Delete_WithTheEnvelopeGone_RemovesLeftoverShardFiles() => AsyncTest.Run(async () =>
+		{
+			using var manager = CreateManager(out var storage);
+			await manager.SaveAsync(Slot, CreateShards(3));
+			storage.Data.Remove(Slot);
+
+			await manager.DeleteAsync(Slot);
+
+			Assert.AreEqual(0, storage.Data.Count);
+		});
+
+		[UnityTest]
+		public IEnumerator Delete_LeavesOtherSlotsAlone_IncludingNestedAndPrefixedNames() => AsyncTest.Run(async () =>
+		{
+			using var manager = CreateManager(out var storage);
+			await manager.SaveAsync("a", CreateShards(2));
+			await manager.SaveAsync("a/b", CreateShards(3));
+			await manager.SaveAsync("ab", CreateShards(4));
+
+			await manager.DeleteAsync("a");
+
+			Assert.IsFalse(storage.Data.ContainsKey("a"));
+			Assert.IsFalse(storage.Data.Keys.Any(k => k.StartsWith("a/") && k.StartsWith("a/b") == false),
+				"Every shard file of slot 'a' must be gone.");
+			Assert.AreEqual(3, (await manager.LoadAsync("a/b")).Count, "A slot nested under the deleted name is another slot.");
+			Assert.AreEqual(4, (await manager.LoadAsync("ab")).Count, "A slot that merely starts with the name is another slot.");
+		});
+
+		[UnityTest]
+		public IEnumerator Delete_OverAStorageThatCannotList_UsesTheEnvelope() => AsyncTest.Run(async () =>
+		{
+			var storage = new UnlistableStorage();
+			using var manager = new SaveManager(new UnityJsonSerializer(), new MultiFileSaveLayout(storage));
+			await manager.SaveAsync(Slot, CreateShards(3));
+
+			await manager.DeleteAsync(Slot);
+
+			Assert.AreEqual(0, storage.Inner.Data.Count, "Without a listing, the readable envelope still names every file.");
+		});
+
+		[UnityTest]
+		public IEnumerator SlotNamesWithSeparators_SaveLoadAndListUnderTheirFullName() => AsyncTest.Run(async () =>
+		{
+			var storage = new MemoryStorage();
+			var layout = new MultiFileSaveLayout(storage);
+			using var manager = new SaveManager(new UnityJsonSerializer(), layout);
+
+			await manager.SaveAsync("saves/slot-1", CreateShards(2));
+			await manager.SaveAsync("saves/slot-2", CreateShards(3));
+
+			CollectionAssert.AreEquivalent(new[] { "saves/slot-1", "saves/slot-2" }, SlotsOf(layout, storage));
+			Assert.AreEqual(3, (await manager.LoadAsync("saves/slot-2")).Count);
+		});
+
+		[UnityTest]
+		public IEnumerator SlotEndingInA32HexSegment_IsRefused() => AsyncTest.Run(async () =>
+		{
+			using var manager = CreateManager(out var storage);
+
+			ArgumentException refused = null;
+
+			try { await manager.SaveAsync($"saves/{ShardHex}", CreateShards(1)); }
+			catch (ArgumentException exception) { refused = exception; }
+
+			Assert.IsNotNull(refused, "Such a slot's envelope key is indistinguishable from another slot's shard file.");
+			StringAssert.Contains("32 hex", refused.Message);
+			Assert.AreEqual(0, storage.Data.Count);
+
+			// Without a separator there is nothing to confuse it with.
+			await manager.SaveAsync(ShardHex, CreateShards(1));
+			Assert.AreEqual(1, (await manager.LoadAsync(ShardHex)).Count);
+		});
+
+		#endregion
 
 		[UnityTest]
 		public IEnumerator Delete_RemovesEnvelopeAndAllShardFiles() => AsyncTest.Run(async () =>

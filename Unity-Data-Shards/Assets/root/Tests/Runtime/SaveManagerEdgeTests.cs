@@ -451,6 +451,19 @@ namespace Saesentsessis.Persistence.Tests
 		#region Dispose
 
 		[Test]
+		public void Constructor_RejectsMissingSerializerOrLayout()
+		{
+			var layout = new SingleFileSaveLayout(new MemoryStorage());
+
+			Assert.AreEqual("serializer",
+				Assert.Throws<ArgumentNullException>(() => new SaveManager(null, layout)).ParamName);
+			Assert.AreEqual("layout",
+				Assert.Throws<ArgumentNullException>(() => new SaveManager(new UnityJsonSerializer(), (ISaveLayout)null)).ParamName);
+			Assert.AreEqual("layout",
+				Assert.Throws<ArgumentNullException>(() => new SaveManager(new UnityJsonSerializer(), (IManagedSaveLayout)null)).ParamName);
+		}
+
+		[Test]
 		public void Dispose_DisposesTheStorageThroughTheLayout()
 		{
 			var manager = CreateManager(out var storage);

@@ -37,6 +37,44 @@ namespace Saesentsessis.Persistence.Tests
 			public IStorage Create() => Created = new MemoryStorage();
 		}
 
+		/// <summary>A transform that only counts its disposal, so a leaked one is visible.</summary>
+		private sealed class TrackedTransform : IStorageTransform, IDisposable
+		{
+			public int DisposeCount;
+
+			public void Apply(ReadOnlySpan<byte> src, System.Buffers.IBufferWriter<byte> dst)
+			{
+				src.CopyTo(dst.GetSpan(src.Length));
+				dst.Advance(src.Length);
+			}
+
+			public void Reverse(ReadOnlySpan<byte> src, System.Buffers.IBufferWriter<byte> dst) => Apply(src, dst);
+
+			public void Dispose() => DisposeCount++;
+		}
+
+		/// <summary>Builds <see cref="TrackedTransform"/>s, or throws when told to.</summary>
+		private sealed class TrackedTransformDescriptor : ITransformDescriptor
+		{
+			public bool Throw;
+			public readonly List<TrackedTransform> Built = new();
+
+			public IStorageTransform Create()
+			{
+				if (Throw)
+					throw new InvalidOperationException("TrackedTransformDescriptor was told to fail.");
+
+				var transform = new TrackedTransform();
+				Built.Add(transform);
+				return transform;
+			}
+		}
+
+		private sealed class ThrowingStorageDescriptor : IStorageDescriptor
+		{
+			public IStorage Create() => throw new InvalidOperationException("ThrowingStorageDescriptor was told to fail.");
+		}
+
 		[SetUp]
 		public void SetUp()
 		{
@@ -221,6 +259,62 @@ namespace Saesentsessis.Persistence.Tests
 		});
 
 		[Test]
+		public void XorTransformDescriptor_WithAnEmptyOrZeroPattern_SaysToFillInThePattern(
+			[Values(0, 1, 2)] int variant)
+		{
+			// A freshly added XOR entry has no pattern. It used to fail inside XorTransform's constructor
+			// with a message about its parameter, while the tooltip claimed it would "mask nothing".
+			var pattern = variant switch { 0 => null, 1 => new byte[0], _ => new byte[] { 0, 0, 0 } };
+			var descriptor = With(new XorTransformDescriptor(), "pattern", pattern);
+
+			var exception = Assert.Throws<InvalidOperationException>(() => descriptor.Create());
+
+			StringAssert.Contains("Pattern is empty or all zero", exception.Message);
+		}
+
+		[Test]
+		public void TransformStorageDescriptor_WithAnEmptyEntry_ThrowsBeforeBuildingAnything()
+		{
+			var first = new TrackedTransformDescriptor();
+			var descriptor = With(With(new TransformStorageDescriptor(), "inner", new MemoryStorageDescriptor()),
+				"transforms", new ITransformDescriptor[] { first, null });
+
+			var exception = Assert.Throws<InvalidOperationException>(() => descriptor.Create());
+
+			StringAssert.Contains("Transform 1 of 2 is empty", exception.Message);
+			Assert.AreEqual(0, first.Built.Count, "Nothing may be built for a chain that is rejected anyway.");
+		}
+
+		[Test]
+		public void TransformStorageDescriptor_WhenTheInnerStorageFails_ReleasesTheBuiltTransforms()
+		{
+			var first = new TrackedTransformDescriptor();
+			var second = new TrackedTransformDescriptor();
+			var descriptor = With(With(new TransformStorageDescriptor(), "inner", new ThrowingStorageDescriptor()),
+				"transforms", new ITransformDescriptor[] { first, second });
+
+			Assert.Throws<InvalidOperationException>(() => descriptor.Create());
+
+			Assert.AreEqual(1, first.Built[0].DisposeCount, "A transform nothing owns yet must be released, not leaked.");
+			Assert.AreEqual(1, second.Built[0].DisposeCount);
+		}
+
+		[Test]
+		public void TransformStorageDescriptor_WhenALaterTransformFails_ReleasesTheEarlierOnes()
+		{
+			var first = new TrackedTransformDescriptor();
+			var failing = new TrackedTransformDescriptor { Throw = true };
+			var inner = new MemoryStorageDescriptor();
+			var descriptor = With(With(new TransformStorageDescriptor(), "inner", inner),
+				"transforms", new ITransformDescriptor[] { first, failing });
+
+			Assert.Throws<InvalidOperationException>(() => descriptor.Create());
+
+			Assert.AreEqual(1, first.Built[0].DisposeCount);
+			Assert.IsNull(inner.Created, "The inner storage comes after the transforms, so it was never built.");
+		}
+
+		[Test]
 		public void TransformStorageDescriptor_EachCreate_BuildsAnIndependentChain()
 		{
 			var inner = new MemoryStorageDescriptor();
@@ -262,15 +356,6 @@ namespace Saesentsessis.Persistence.Tests
 			{
 				Release(transform);
 			}
-		}
-
-		[Test]
-		public void XorTransformDescriptor_EmptyOrMissingPattern_Throws()
-		{
-			Assert.Throws<ArgumentException>(() => new XorTransformDescriptor().Create(),
-				"An unset pattern masks nothing; building it must not pretend otherwise.");
-			Assert.Throws<ArgumentException>(() => With(new XorTransformDescriptor(), "pattern", new byte[0]).Create());
-			Assert.Throws<ArgumentException>(() => With(new XorTransformDescriptor(), "pattern", new byte[4]).Create());
 		}
 
 		[Test]
