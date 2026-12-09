@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `NewtonsoftJsonSerializer.CreateDefaultSettings()`, `MigrationRegistry.Validate()`.
 - `SaveLayoutResult(envelope, buffer, payloadOffset, payloadLength, ranges)`: a result whose payload is a view into a buffer it owns and releases. A range outside the buffer throws `ArgumentOutOfRangeException` in players too, not only where Collections checks are on.
+- **Saves from every release since 0.6.0 are tested to load.** The test suite carries saves written by 0.6.0, 0.7.0 and 0.7.1 in eight configurations (single-file and multi-file; XOR, Deflate and AES, alone and chained; `UnityJsonSerializer` and Newtonsoft), including a shard migrated on load, and checks that the current version loads them, reads their headers, and saves them again. Each release adds its own.
 
 
 ## [0.7.1] - 2026-12-09
