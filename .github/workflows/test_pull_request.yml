@@ -11,6 +11,8 @@ permissions:
   checks: write
 
 jobs:
+  # Play mode tests, in every configuration. One editor image is enough here: the images differ
+  # only in the player build support they carry, which this mode never uses.
   test-unity:
     strategy:
       fail-fast: false
@@ -20,10 +22,77 @@ jobs:
             projectPath: "./Unity-Tests/2022.3.62f3"
           - unityVersion: "6000.3.1f1"
             projectPath: "./Unity-Tests/6000.3.1f1"
-        testMode: [editmode, playmode, standalone]
+        testMode: [playmode]
+        # The package compiles differently under each of its two scripting defines and with or
+        # without UniTask (its optional async backend): eight configurations, each its own run.
+        variant:
+          - { name: "task",                  defines: "",                                                                        unitask: "" }
+          - { name: "task-integrity",        defines: "ENABLE_PERSISTENCE_INTEGRITY_CHECKS",                                     unitask: "" }
+          - { name: "task-safe",             defines: "ENABLE_PERSISTENCE_SAFE_CONCURRENCY",                                     unitask: "" }
+          - { name: "task-integrity-safe",   defines: "ENABLE_PERSISTENCE_INTEGRITY_CHECKS;ENABLE_PERSISTENCE_SAFE_CONCURRENCY", unitask: "" }
+          - { name: "unitask",               defines: "",                                                                        unitask: "2.5.10" }
+          - { name: "unitask-integrity",     defines: "ENABLE_PERSISTENCE_INTEGRITY_CHECKS",                                     unitask: "2.5.10" }
+          - { name: "unitask-safe",          defines: "ENABLE_PERSISTENCE_SAFE_CONCURRENCY",                                     unitask: "2.5.10" }
+          - { name: "unitask-integrity-safe", defines: "ENABLE_PERSISTENCE_INTEGRITY_CHECKS;ENABLE_PERSISTENCE_SAFE_CONCURRENCY", unitask: "2.5.10" }
     uses: ./.github/workflows/test_unity_plugin.yml
     with:
       projectPath: ${{ matrix.config.projectPath }}
       unityVersion: ${{ matrix.config.unityVersion }}
       testMode: ${{ matrix.testMode }}
+      variant: ${{ matrix.variant.name }}
+      defines: ${{ matrix.variant.defines }}
+      unitaskVersion: ${{ matrix.variant.unitask }}
+      platforms: '["base"]'
+    secrets: inherit
+
+  # Editor tests, once per async backend. They contain no define-dependent code, and the play
+  # mode runs above already compile the Editor assemblies under every define permutation, so the
+  # six other configurations would only repeat these runs.
+  test-unity-editmode:
+    strategy:
+      fail-fast: false
+      matrix:
+        config:
+          - unityVersion: "2022.3.62f3"
+            projectPath: "./Unity-Tests/2022.3.62f3"
+          - unityVersion: "6000.3.1f1"
+            projectPath: "./Unity-Tests/6000.3.1f1"
+        variant:
+          - { name: "task",                   defines: "",                                                                        unitask: "" }
+          - { name: "unitask-integrity-safe", defines: "ENABLE_PERSISTENCE_INTEGRITY_CHECKS;ENABLE_PERSISTENCE_SAFE_CONCURRENCY", unitask: "2.5.10" }
+    uses: ./.github/workflows/test_unity_plugin.yml
+    with:
+      projectPath: ${{ matrix.config.projectPath }}
+      unityVersion: ${{ matrix.config.unityVersion }}
+      testMode: editmode
+      variant: ${{ matrix.variant.name }}
+      defines: ${{ matrix.variant.defines }}
+      unitaskVersion: ${{ matrix.variant.unitask }}
+      platforms: '["base"]'
+    secrets: inherit
+
+  # Tests inside a built player, on both player images. A player build per configuration would
+  # multiply the slowest job by eight, so this runs the two ends: everything on with UniTask, and
+  # the plain build most projects ship.
+  test-unity-standalone:
+    strategy:
+      fail-fast: false
+      matrix:
+        config:
+          - unityVersion: "2022.3.62f3"
+            projectPath: "./Unity-Tests/2022.3.62f3"
+          - unityVersion: "6000.3.1f1"
+            projectPath: "./Unity-Tests/6000.3.1f1"
+        variant:
+          - { name: "task",                   defines: "",                                                                        unitask: "" }
+          - { name: "unitask-integrity-safe", defines: "ENABLE_PERSISTENCE_INTEGRITY_CHECKS;ENABLE_PERSISTENCE_SAFE_CONCURRENCY", unitask: "2.5.10" }
+    uses: ./.github/workflows/test_unity_plugin.yml
+    with:
+      projectPath: ${{ matrix.config.projectPath }}
+      unityVersion: ${{ matrix.config.unityVersion }}
+      testMode: standalone
+      variant: ${{ matrix.variant.name }}
+      defines: ${{ matrix.variant.defines }}
+      unitaskVersion: ${{ matrix.variant.unitask }}
+      platforms: '["base", "windows-mono"]'
     secrets: inherit

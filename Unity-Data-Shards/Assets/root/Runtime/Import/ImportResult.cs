@@ -2,7 +2,7 @@ using System.Runtime.InteropServices;
 
 namespace Saesentsessis.Persistence.Import
 {
-	/// <summary>Outcome of a <see cref="ShardImportPipeline"/> run.</summary>
+	/// <summary>Outcome of an import that commits to a slot.</summary>
 	public enum ImportStatus
 	{
 		/// <summary>Importers ran and the resulting shards were committed to the slot.</summary>
@@ -16,8 +16,10 @@ namespace Saesentsessis.Persistence.Import
 	}
 
 	/// <summary>
-	/// Result of an import run. Fields are declared largest-alignment first so the sequential
-	/// layout packs without padding holes.
+	/// Result of <see cref="ShardImportPipeline.ImportAsync(SaveManager, string, bool, System.Threading.CancellationToken)"/>,
+	/// the import that commits to a slot. A conversion without a save returns the
+	/// <see cref="ShardStore"/> directly. Fields are declared largest-alignment first so the
+	/// sequential layout packs without padding holes.
 	/// </summary>
 	[StructLayout(LayoutKind.Sequential)]
 	public readonly struct ImportResult

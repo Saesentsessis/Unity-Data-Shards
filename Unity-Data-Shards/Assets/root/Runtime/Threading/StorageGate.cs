@@ -1,14 +1,16 @@
-using System.Diagnostics;
+#if UNITY_6000_5_OR_NEWER && !PERSISTENCE_LEGACY_LIFECYCLE
+#define PERSISTENCE_LIFECYCLE_ATTRIBUTES
+#endif
 using System.Threading;
 #if ENABLE_PERSISTENCE_SAFE_CONCURRENCY || UNITY_EDITOR
 using System;
 using System.Collections.Concurrent;
 #endif
-#if PERSISTENCE_HAS_UNITASK
-using Cysharp.Threading.Tasks;
-using TaskType = Cysharp.Threading.Tasks.UniTask;
-#else
-using TaskType = System.Threading.Tasks.Task;
+#if UNITY_6000_5_OR_NEWER
+using Unity.Scripting.LifecycleManagement;
+#endif
+#if UNITY_EDITOR && PERSISTENCE_LIFECYCLE_ATTRIBUTES
+using UnityEngine;
 #endif
 
 namespace Saesentsessis.Persistence.Threading
@@ -44,8 +46,22 @@ namespace Saesentsessis.Persistence.Threading
 	/// save directory stay uncoordinated — a named mutex is Windows-shaped and the mobile story is
 	/// worse, so that remains explicitly out of scope.
 	/// </para>
+	/// <para>
+	/// <b>Play mode.</b> The gates are static, so with domain reload disabled they would outlive a
+	/// play session: a gate held by an operation that never finished would block that file for the
+	/// rest of the editor session, and the table would only ever grow. <see cref="Reset"/> drops
+	/// them all when play mode is left (the <c>[OnExitingPlayMode]</c> attribute on Unity 6000.5+,
+	/// <c>playModeStateChanged</c> before; define <c>PERSISTENCE_LEGACY_LIFECYCLE</c> to force the
+	/// older path). That is safe only because a caller releases the gate it was <i>handed</i>
+	/// (<see cref="StorageGateHold"/>), never whatever the table holds under that name by then.
+	/// </para>
 	/// </remarks>
-	internal static class StorageGate
+#if UNITY_6000_5_OR_NEWER
+	// Gates must survive a switch while operations hold them; they are dropped explicitly when play mode is left.
+	[NoAutoStaticsCleanup]
+#endif
+	// Partial: lifecycle-attribute methods need it (UAC0031).
+	internal static partial class StorageGate
 	{
 #if ENABLE_PERSISTENCE_SAFE_CONCURRENCY || UNITY_EDITOR
 		/// <summary>
@@ -59,62 +75,78 @@ namespace Saesentsessis.Persistence.Threading
 			new(StringComparer.OrdinalIgnoreCase);
 #endif
 
-		/// <summary>Claims <paramref name="resource"/>, awaiting whoever holds it.</summary>
+		/// <summary>
+		/// The gate for <paramref name="resource"/>. Enter it, do the work, exit <b>the same
+		/// value</b>: <c>var gate = StorageGate.Get(path); await gate.EnterAsync(); try { ... }
+		/// finally { gate.Exit(); }</c>.
+		/// </summary>
 		/// <param name="resource">
 		/// Canonical identity of the thing being locked — for a file backend, the resolved absolute
 		/// path. Two callers naming the same resource must produce the same string, which is what
 		/// makes them meet.
 		/// </param>
-		public static TaskType EnterAsync(string resource, CancellationToken cancellation = default)
+		public static StorageGateHold Get(string resource)
 		{
 #if ENABLE_PERSISTENCE_SAFE_CONCURRENCY || UNITY_EDITOR
-			var semaphore = Gates.GetOrAdd(resource, static _ => new SemaphoreSlim(1, 1));
-#if PERSISTENCE_HAS_UNITASK
-			return semaphore.WaitAsync(cancellation).AsUniTask();
+			return new StorageGateHold(Gates.GetOrAdd(resource, static _ => new SemaphoreSlim(1, 1)));
 #else
-			return semaphore.WaitAsync(cancellation);
-#endif // PERSISTENCE_HAS_UNITASK
-#else
-			return PersistenceTask.CompletedTask;
-#endif // ENABLE_PERSISTENCE_SAFE_CONCURRENCY || UNITY_EDITOR
-		}
-
-		/// <summary>
-		/// Blocking counterpart, for a critical section already off the caller thread that contains
-		/// no awaits.
-		/// </summary>
-		public static void Enter(string resource)
-		{
-#if ENABLE_PERSISTENCE_SAFE_CONCURRENCY || UNITY_EDITOR
-			Gates.GetOrAdd(resource, static _ => new SemaphoreSlim(1, 1)).Wait();
+			return default;
 #endif
 		}
 
 		/// <summary>
-		/// Releases <paramref name="resource"/>. Pair with every successful Enter/EnterAsync.
+		/// Forgets every gate. Whoever holds one keeps it and releases it as usual; the next caller
+		/// for the same resource starts on a fresh one.
 		/// </summary>
 		/// <remarks>
-		/// <see cref="SemaphoreSlim"/> is not thread-affine, so releasing on a different thread from
-		/// the one that took it is legal — which the read path relies on, since it acquires before a
-		/// thread-pool hop and releases after coming back.
+		/// <para>
+		/// Not disposed, only dropped: an operation still inside its critical section exits the
+		/// semaphore it was handed, and disposing it underneath would turn that into an
+		/// <see cref="ObjectDisposedException"/>. The collector takes it once the last holder lets go.
+		/// </para>
+		/// <para>
+		/// The cost is one narrow window: an operation that straddles the reset and a new one on the
+		/// same resource are no longer serialized against each other. Between play sessions that
+		/// means a file write still finishing on the pool against a Save Viewer refresh started in
+		/// the same instant, which beats a gate that never opens again.
+		/// </para>
 		/// </remarks>
-		public static void Exit(string resource)
+		internal static void Reset()
 		{
 #if ENABLE_PERSISTENCE_SAFE_CONCURRENCY || UNITY_EDITOR
-			if (Gates.TryGetValue(resource, out var semaphore))
-				semaphore.Release();
+			Gates.Clear();
 #endif
 		}
+
+#if UNITY_EDITOR
+#if PERSISTENCE_LIFECYCLE_ATTRIBUTES
+		[OnExitingPlayMode]
+		private static void OnExitingPlayMode() => Reset();
+#else
+		[UnityEditor.InitializeOnLoadMethod]
+		private static void SubscribeToPlayModeChanges()
+		{
+			UnityEditor.EditorApplication.playModeStateChanged -= OnPlayModeStateChanged;
+			UnityEditor.EditorApplication.playModeStateChanged += OnPlayModeStateChanged;
+		}
+
+		private static void OnPlayModeStateChanged(UnityEditor.PlayModeStateChange state)
+		{
+			if (state == UnityEditor.PlayModeStateChange.ExitingPlayMode)
+				Reset();
+		}
+#endif // PERSISTENCE_LIFECYCLE_ATTRIBUTES
+#endif // UNITY_EDITOR
 
 		/// <summary>
 		/// Number of resources currently tracked. Test-only: the growth bound is the point of it.
 		/// </summary>
 		/// <remarks>
-		/// Entries are never removed. The key space is bounded by save structure rather than user
-		/// input — one per slot plus one per shard file — so a large multi-file project reaches a
-		/// few thousand semaphores and stops. Reference-counted removal is the usual answer if that
-		/// ever stops being true, but it carries an acquire/remove race not worth taking on until a
-		/// real project needs it.
+		/// Entries are removed only by <see cref="Reset"/>. Within a session the key space is bounded
+		/// by save structure rather than user input — one per slot plus one per shard file — so a
+		/// large multi-file project reaches a few thousand semaphores and stops. Reference-counted
+		/// removal is the usual answer if that ever stops being true, but it carries an
+		/// acquire/remove race not worth taking on until a real project needs it.
 		/// </remarks>
 		internal static int TrackedResources
 		{

@@ -10,6 +10,12 @@ permissions:
   contents: write
   checks: write
 
+# Serialize releases so two quick pushes to main can't race to create the
+# same tag/release. Queued runs wait instead of being cancelled mid-publish.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   INSTALLER_UNITY_VERSION: 2022.3.62f3
 
@@ -124,10 +130,14 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ./Installer/Library
-          key: Library-Unity-Installer
+          # Content-based key: cache entries are immutable, so a fixed key would
+          # never be refreshed. restore-keys falls back to the newest prior cache.
+          key: Library-Unity-Installer-${{ env.INSTALLER_UNITY_VERSION }}-${{ hashFiles('Installer/Assets/**', 'Installer/Packages/**', 'Installer/ProjectSettings/**', 'Unity-Data-Shards/Assets/root/**') }}
+          restore-keys: |
+            Library-Unity-Installer-${{ env.INSTALLER_UNITY_VERSION }}-
 
       - name: Test Unity Installer (EditMode)
-        uses: game-ci/unity-test-runner@v4
+        uses: game-ci/unity-test-runner@v4.3.2
         env:
           UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
           UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
@@ -268,6 +278,8 @@ jobs:
           path: /tmp/signed-upm-dist/*.tgz
 
   # --- UNITY TESTS (full matrix) ---
+  # Play mode tests, in every configuration. One editor image is enough here: the images differ
+  # only in the player build support they carry, which this mode never uses.
   test-unity:
     needs: [build-unity-installer]
     strategy:
@@ -278,12 +290,81 @@ jobs:
             projectPath: "./Unity-Tests/2022.3.62f3"
           - unityVersion: "6000.3.1f1"
             projectPath: "./Unity-Tests/6000.3.1f1"
-        testMode: [editmode, playmode, standalone]
+        testMode: [playmode]
+        # The package compiles differently under each of its two scripting defines and with or
+        # without UniTask (its optional async backend): eight configurations, each its own run.
+        variant:
+          - { name: "task",                  defines: "",                                                                        unitask: "" }
+          - { name: "task-integrity",        defines: "ENABLE_PERSISTENCE_INTEGRITY_CHECKS",                                     unitask: "" }
+          - { name: "task-safe",             defines: "ENABLE_PERSISTENCE_SAFE_CONCURRENCY",                                     unitask: "" }
+          - { name: "task-integrity-safe",   defines: "ENABLE_PERSISTENCE_INTEGRITY_CHECKS;ENABLE_PERSISTENCE_SAFE_CONCURRENCY", unitask: "" }
+          - { name: "unitask",               defines: "",                                                                        unitask: "2.5.10" }
+          - { name: "unitask-integrity",     defines: "ENABLE_PERSISTENCE_INTEGRITY_CHECKS",                                     unitask: "2.5.10" }
+          - { name: "unitask-safe",          defines: "ENABLE_PERSISTENCE_SAFE_CONCURRENCY",                                     unitask: "2.5.10" }
+          - { name: "unitask-integrity-safe", defines: "ENABLE_PERSISTENCE_INTEGRITY_CHECKS;ENABLE_PERSISTENCE_SAFE_CONCURRENCY", unitask: "2.5.10" }
     uses: ./.github/workflows/test_unity_plugin.yml
     with:
       projectPath: ${{ matrix.config.projectPath }}
       unityVersion: ${{ matrix.config.unityVersion }}
       testMode: ${{ matrix.testMode }}
+      variant: ${{ matrix.variant.name }}
+      defines: ${{ matrix.variant.defines }}
+      unitaskVersion: ${{ matrix.variant.unitask }}
+      platforms: '["base"]'
+    secrets: inherit
+
+  # Editor tests, once per async backend. They contain no define-dependent code, and the play
+  # mode runs above already compile the Editor assemblies under every define permutation, so the
+  # six other configurations would only repeat these runs.
+  test-unity-editmode:
+    needs: [build-unity-installer]
+    strategy:
+      fail-fast: false
+      matrix:
+        config:
+          - unityVersion: "2022.3.62f3"
+            projectPath: "./Unity-Tests/2022.3.62f3"
+          - unityVersion: "6000.3.1f1"
+            projectPath: "./Unity-Tests/6000.3.1f1"
+        variant:
+          - { name: "task",                   defines: "",                                                                        unitask: "" }
+          - { name: "unitask-integrity-safe", defines: "ENABLE_PERSISTENCE_INTEGRITY_CHECKS;ENABLE_PERSISTENCE_SAFE_CONCURRENCY", unitask: "2.5.10" }
+    uses: ./.github/workflows/test_unity_plugin.yml
+    with:
+      projectPath: ${{ matrix.config.projectPath }}
+      unityVersion: ${{ matrix.config.unityVersion }}
+      testMode: editmode
+      variant: ${{ matrix.variant.name }}
+      defines: ${{ matrix.variant.defines }}
+      unitaskVersion: ${{ matrix.variant.unitask }}
+      platforms: '["base"]'
+    secrets: inherit
+
+  # Tests inside a built player, on both player images. A player build per configuration would
+  # multiply the slowest job by eight, so this runs the two ends: everything on with UniTask, and
+  # the plain build most projects ship.
+  test-unity-standalone:
+    needs: [build-unity-installer]
+    strategy:
+      fail-fast: false
+      matrix:
+        config:
+          - unityVersion: "2022.3.62f3"
+            projectPath: "./Unity-Tests/2022.3.62f3"
+          - unityVersion: "6000.3.1f1"
+            projectPath: "./Unity-Tests/6000.3.1f1"
+        variant:
+          - { name: "task",                   defines: "",                                                                        unitask: "" }
+          - { name: "unitask-integrity-safe", defines: "ENABLE_PERSISTENCE_INTEGRITY_CHECKS;ENABLE_PERSISTENCE_SAFE_CONCURRENCY", unitask: "2.5.10" }
+    uses: ./.github/workflows/test_unity_plugin.yml
+    with:
+      projectPath: ${{ matrix.config.projectPath }}
+      unityVersion: ${{ matrix.config.unityVersion }}
+      testMode: standalone
+      variant: ${{ matrix.variant.name }}
+      defines: ${{ matrix.variant.defines }}
+      unitaskVersion: ${{ matrix.variant.unitask }}
+      platforms: '["base", "windows-mono"]'
     secrets: inherit
 
   # Atomic publish point — gated on EVERY prerequisite (tests, installer build,
@@ -300,6 +381,8 @@ jobs:
         build-unity-installer,
         build-signed-upm-package,
         test-unity,
+        test-unity-editmode,
+        test-unity-standalone,
       ]
     if: needs.check-version-tag.outputs.tag_exists == 'false'
     outputs:
@@ -347,11 +430,17 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-  # Cleanup job to remove build artifacts after the atomic publish.
+  # Cleanup job to remove build artifacts after a successful atomic publish.
+  # Runs only on success so artifacts from failed runs stay available for
+  # debugging (they expire per the repo's artifact retention setting).
   cleanup-artifacts:
     runs-on: ubuntu-latest
     needs: [release-unity-plugin]
-    if: always()
+    if: needs.release-unity-plugin.result == 'success'
+    # Deleting artifacts requires actions:write; job-level permissions replace
+    # the workflow-level set, so nothing else is granted here.
+    permissions:
+      actions: write
     steps:
       - name: Delete Unity Package artifacts
         uses: geekyeggo/delete-artifact@v5

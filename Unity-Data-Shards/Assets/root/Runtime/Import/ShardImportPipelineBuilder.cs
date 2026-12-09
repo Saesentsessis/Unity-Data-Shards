@@ -12,6 +12,10 @@ namespace Saesentsessis.Persistence.Import
 	/// importer. Payloads of the same type are batched into a single step, so a background importer
 	/// costs one scheduled task per type rather than one per payload.
 	/// <para>
+	/// The builder needs no <see cref="SaveManager"/>: a pipeline converts, and saving the result
+	/// is a separate, optional step (see <see cref="ShardImportPipeline"/>).
+	/// </para>
+	/// <para>
 	/// Both registration methods are generic, so every closed generic the pipeline needs is emitted
 	/// by the compiler at the call site. Nothing here reflects over types at build time, which keeps
 	/// the pipeline safe under IL2CPP/AOT.
@@ -27,7 +31,6 @@ namespace Saesentsessis.Persistence.Import
 			public Func<object, IImportStep> CreateStep;
 		}
 
-		private readonly SaveManager _manager;
 		private readonly Dictionary<Type, List<ImporterEntry>> _importers = new();
 
 		// Value is a List<TLegacy> boxed as object; only the generic registration methods ever cast it.
@@ -38,11 +41,6 @@ namespace Saesentsessis.Persistence.Import
 		private readonly List<Type> _payloadOrder = new();
 
 		private ImportOptions _options;
-
-		public ShardImportPipelineBuilder(SaveManager manager)
-		{
-			_manager = manager ?? throw new ArgumentNullException(nameof(manager));
-		}
 
 		/// <summary>
 		/// Registers an importer for a legacy type. Several importers may be registered for the same
@@ -172,7 +170,7 @@ namespace Saesentsessis.Persistence.Import
 				}
 			}
 
-			return new ShardImportPipeline(_manager, background, sync, _options);
+			return new ShardImportPipeline(background, sync, _options);
 		}
 
 		/// <summary>Reports every payload type lacking an importer at once, rather than the first.</summary>

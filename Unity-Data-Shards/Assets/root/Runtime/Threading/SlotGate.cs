@@ -5,7 +5,6 @@ using System.Threading;
 using System.Collections.Concurrent;
 #endif
 #if PERSISTENCE_HAS_UNITASK
-using Cysharp.Threading.Tasks;
 using TaskType = Cysharp.Threading.Tasks.UniTask;
 #else
 using TaskType = System.Threading.Tasks.Task;
@@ -51,11 +50,7 @@ namespace Saesentsessis.Persistence.Threading
 		{
 #if ENABLE_PERSISTENCE_SAFE_CONCURRENCY
 			var semaphore = _gates.GetOrAdd(key, static _ => new SemaphoreSlim(1, 1));
-#if PERSISTENCE_HAS_UNITASK
-			return semaphore.WaitAsync(cancellation).AsUniTask();
-#else
-			return semaphore.WaitAsync(cancellation);
-#endif // PERSISTENCE_HAS_UNITASK
+			return PersistenceTask.WaitAsync(semaphore, cancellation);
 #else
 			DetectOverlap(key);
 			return PersistenceTask.CompletedTask;

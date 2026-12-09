@@ -102,7 +102,9 @@ namespace Saesentsessis.Persistence.Storage
 
 			// The extension lands inside a file name, so a separator in it would silently move keys
 			// into a subdirectory — and anything the platform rejects would fail only at write time.
-			if (trimmed.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+			// The backslash is checked by name: the platform's own list only includes it on Windows,
+			// and it is refused in keys everywhere for the reasons given in BuildPath.
+			if (trimmed.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || trimmed.IndexOf('\\') >= 0)
 				throw new InvalidPathException(
 					$"[FileStorage] File extension '{fileExtension}' contains characters that are not " +
 					"valid in a file name on this platform.");
@@ -123,7 +125,8 @@ namespace Saesentsessis.Persistence.Storage
 			// live file, so a content read overlapping it can have the file move out from under the
 			// handle. Acquired here rather than inside PrepareRead because SemaphoreSlim is NOT
 			// reentrant — taking it at both levels would deadlock against itself.
-			await StorageGate.EnterAsync(path, cancellation);
+			var gate = StorageGate.Get(path);
+			await gate.EnterAsync(cancellation);
 
 			try
 			{
@@ -167,7 +170,7 @@ namespace Saesentsessis.Persistence.Storage
 			}
 			finally
 			{
-				StorageGate.Exit(path);
+				gate.Exit();
 			}
 		}
 
@@ -192,7 +195,8 @@ namespace Saesentsessis.Persistence.Storage
 
 				// Blocking rather than async: the whole dance is synchronous and already off the
 				// caller thread, so there is nothing to yield to.
-				StorageGate.Enter(p);
+				var gate = StorageGate.Get(p);
+				gate.Enter();
 
 				try
 				{
@@ -200,7 +204,7 @@ namespace Saesentsessis.Persistence.Storage
 				}
 				finally
 				{
-					StorageGate.Exit(p);
+					gate.Exit();
 				}
 			}, state, cancellation);
 #endif
@@ -217,7 +221,8 @@ namespace Saesentsessis.Persistence.Storage
 
 			// Single-threaded platform: the gate is uncontended, and the write is a memcpy into
 			// MEMFS rather than a disk seek.
-			StorageGate.Enter(path);
+			var gate = StorageGate.Get(path);
+			gate.Enter();
 
 			try
 			{
@@ -225,7 +230,7 @@ namespace Saesentsessis.Persistence.Storage
 			}
 			finally
 			{
-				StorageGate.Exit(path);
+				gate.Exit();
 			}
 
 			await Storage.WebGL.WebGLFileSystem.FlushAsync();
@@ -261,7 +266,8 @@ namespace Saesentsessis.Persistence.Storage
 			// about to move the live file into.
 			return PersistenceTask.RunOnThreadPool(static p =>
 				{
-					StorageGate.Enter(p);
+					var gate = StorageGate.Get(p);
+					gate.Enter();
 
 					try
 					{
@@ -278,7 +284,7 @@ namespace Saesentsessis.Persistence.Storage
 					}
 					finally
 					{
-						StorageGate.Exit(p);
+						gate.Exit();
 					}
 				},
 				path,
@@ -296,7 +302,8 @@ namespace Saesentsessis.Persistence.Storage
 
 			var path = ResolvePath(key);
 
-			StorageGate.Enter(path);
+			var gate = StorageGate.Get(path);
+			gate.Enter();
 
 			try
 			{
@@ -306,7 +313,7 @@ namespace Saesentsessis.Persistence.Storage
 			}
 			finally
 			{
-				StorageGate.Exit(path);
+				gate.Exit();
 			}
 
 			await Storage.WebGL.WebGLFileSystem.FlushAsync();
@@ -508,6 +515,20 @@ namespace Saesentsessis.Persistence.Storage
 		// Runs once per key ever (see _pathCache) — plain concat is the right tool.
 		private string BuildPath(string key)
 		{
+			// Refused on every platform, for two reasons that are both about the key not meaning
+			// what its author thinks:
+			//   * a backslash separates directories on Windows and is an ordinary file name
+			//     character everywhere else, so one key would name a nested file on a PC and a flat
+			//     file with a backslash in its name on a phone;
+			//   * off Windows such a file can be written but not read back. Measured on Android:
+			//     File.* creates "a\b.save", and AsyncReadManager then fails with "Could not open
+			//     file". A save that stores and cannot load is worse than a key that is refused.
+			// '/' nests on every platform. Never gated: caller input.
+			if (key.IndexOf('\\') >= 0)
+				throw new InvalidPathException(
+					$"Key '{key}' contains a backslash. Use '/' to nest keys: a backslash is a directory " +
+					"separator on Windows only, and elsewhere a file named with one cannot be read back.");
+
 			var localPath = string.Create(key.Length + _fileExtension.Length + 1, (key, _fileExtension),
 				static (span, state) =>
 				{

@@ -5,6 +5,44 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-08
+
+### Changed
+
+- A disposed `SaveManager` throws `ObjectDisposedException` from `SaveAsync`, `LoadAsync`, `ExistsAsync` and `DeleteAsync`. Until now such a call ran into the released chain and failed wherever that happened to break. Calling `Dispose` twice is safe.
+- **BREAKING:** the import pipeline no longer needs a `SaveManager`. It converts legacy data into shards and returns them; committing them to a slot is an optional last step.
+
+  | 0.6.0 | 0.7.0 |
+  |---|---|
+  | `new ShardImportPipelineBuilder(manager)` | `new ShardImportPipelineBuilder()` |
+  | `pipeline.RunAsync(slot)` | `pipeline.ImportAsync(manager, slot)` |
+  | `.WithOptions(new ImportOptions { Overwrite = true })` … `.RunAsync(slot)` | `pipeline.ImportAsync(manager, slot, overwrite: true)` |
+
+  `ImportResult`, `ImportStatus` and `ImportOptions.CapacityHint` are unchanged.
+- **BREAKING:** `FileStorage` rejects a key or file extension containing a backslash, on every platform, with `InvalidPathException`. A backslash is a directory separator on Windows only, so such a key named different files per platform, and on Android a save written under one could not be read back. Nest keys with `/`; on Windows `a\b` and `a/b` are the same file.
+
+### Added
+
+- `ShardImportPipeline.ImportAsync()` runs the importers and returns the shards as a `ShardStore` without saving anything. A pipeline can be run more than once.
+- `SaveManager.ImportAsync(pipeline, slot, overwrite)`, the committing call written from the manager's side.
+
+### Fixed
+
+- **Disposing a `SaveManager` while one of its operations was still running pulled its memory out from under it.** `Dispose` returned the cached envelope's arrays to the pool and freed the slot's range buffer immediately, so a save still serializing on the thread pool came back to a cleared type table (`ArgumentNullException` out of `EnvelopeCodec.ExactEncodedSize`) or wrote into freed memory. Stopping play mode or unloading a scene mid-save was enough. `Dispose` now lets operations in flight finish and releases when the last one returns, on the main thread (a storage's `Dispose` may call main-thread-only APIs such as `PlayerPrefs.Save`), logging rather than throwing a failure of that release so it never fails the operation that finished; with nothing in flight it releases at once, as before.
+- **With UniTask, every save, load and delete under `ENABLE_PERSISTENCE_SAFE_CONCURRENCY` waited one frame**, and in the Editor so did every `FileStorage` read whatever the defines: 16.7 ms per operation at 60 fps, and N frames for a multi-file load of N shards. The same calls **threw `InvalidOperationException` when made from a thread-pool thread**. A free slot or file is now entered synchronously, from any thread.
+- **`SaveManager.SaveAsync` released a slot it had never entered.** Under `ENABLE_PERSISTENCE_SAFE_CONCURRENCY`, a save cancelled while waiting for a busy slot let the next save run beside the one still writing, and a save called with an already-cancelled token threw `SemaphoreFullException`. Under `ENABLE_PERSISTENCE_INTEGRITY_CHECKS` alone, a refused overlapping save hid the next overlap from the detector.
+- **With domain reload disabled, a file left locked by one play session stayed locked in the next.** A `FileStorage` operation that never finished kept its file's lock for the rest of the Editor session, so the next save or Save Viewer refresh of that file waited forever. The locks are dropped when play mode is left.
+- Import:
+  - importers not reporting `SupportsBackgroundImport` ran off the main thread when the import was started from another thread, and so did the save;
+  - a failed import leaked the shards it had produced; those implementing `IDisposable` are now disposed, also when the save fails;
+  - a null or empty slot passed together with `Overwrite` was only rejected after the whole conversion had run.
+- The `Tools/Saesentsessis/Persistence` toggles took a scripting define that merely ends with a package keyword (`MY_ENABLE_PERSISTENCE_INTEGRITY_CHECKS`) for the keyword itself: the menu showed the check as enabled, and turning it off cut the tail off the other define.
+
+### Documentation
+
+- **Corrected:** the `ISaveLayout` and `IManagedSaveLayout` API docs still described the payload copy that 0.6.0 removed, and said an incremental layout receives only dirty shards. It receives dirty shards plus the clean ones it does not report through `IIncrementalSaveLayout`.
+- The repository README's link to `docs/performance-assesment.md` pointed outside the repository.
+
 ## [0.6.0] - 2026-08-03
 
 A pipeline pass that removes every payload copy the package was making for its own convenience.

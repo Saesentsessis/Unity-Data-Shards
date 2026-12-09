@@ -4,12 +4,58 @@ name: test-unity-plugin
 # 1. Triggers
 ##############################################################################
 on:
+  # Manual runs read UNITY_* from repository secrets directly.
   workflow_dispatch:
+    inputs:
+      projectPath:
+        description: Unity test project to run
+        required: true
+        type: string
+        default: ./Unity-Tests/2022.3.62f3
+      unityVersion:
+        description: Unity editor version (must match the project)
+        required: true
+        type: string
+        default: 2022.3.62f3
+      testMode:
+        description: Test mode
+        required: true
+        type: choice
+        options: [editmode, playmode, standalone]
+        default: playmode
+      variant:
+        description: Short name of the configuration, used in job, check and artifact names
+        required: false
+        type: string
+        default: manual
+      defines:
+        description: Scripting defines for the run, separated by semicolons (empty = none)
+        required: false
+        type: string
+        default: ENABLE_PERSISTENCE_INTEGRITY_CHECKS;ENABLE_PERSISTENCE_SAFE_CONCURRENCY
+      unitaskVersion:
+        description: UniTask version to install for the run (empty = System.Threading.Tasks backend)
+        required: false
+        type: string
+        default: ""
+      platforms:
+        description: GameCI editor images to run on, as a JSON array
+        required: false
+        type: string
+        default: '["base"]'
   workflow_call:
     inputs:
       projectPath: { required: true, type: string }
       unityVersion: { required: true, type: string }
       testMode: { required: true, type: string }
+      # One cell of the configuration matrix. The package compiles differently under each of its
+      # two scripting defines and with or without UniTask, so every combination is its own run.
+      # Callers pass all three explicitly. The defaults are empty on purpose: an empty value is a
+      # real configuration here (no defines, no UniTask), so it must never mean "use a default".
+      variant: { required: false, type: string, default: task }
+      defines: { required: false, type: string, default: "" }
+      unitaskVersion: { required: false, type: string, default: "" }
+      platforms: { required: false, type: string, default: '["base", "windows-mono"]' }
     secrets:
       UNITY_LICENSE: { required: true }
       UNITY_EMAIL: { required: true }
@@ -24,10 +70,14 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
-        platform: [base, windows-mono]
+        platform: ${{ fromJSON(inputs.platforms) }}
 
-    name: ${{ inputs.unityVersion }} ${{ inputs.testMode }} on ${{ matrix.platform }}
+    name: ${{ inputs.unityVersion }} ${{ inputs.testMode }} ${{ inputs.variant }} on ${{ matrix.platform }}
     runs-on: ${{ matrix.os }}
+
+    env:
+      ARTIFACTS_PATH: artifacts-${{ inputs.unityVersion }}-${{ inputs.testMode }}-${{ inputs.variant }}-${{ matrix.platform }}
+      PROJECT_PATH: ${{ inputs.projectPath }}
 
     # game-ci/unity-test-runner publishes results as a Check Run via githubToken,
     # which requires checks:write. Bounded by the caller's granted permissions.
@@ -57,22 +107,53 @@ jobs:
           swap-storage: true
 
       # --------------------------------------------------------------------- #
-      # 2-c. Cache & run the Unity test-runner
+      # 2-c. Put the test project into this run's configuration
+      # --------------------------------------------------------------------- #
+      # Writes the scripting defines into the project's Player settings and, for the UniTask
+      # variants, adds UniTask to its manifest. Both files are tracked; "Restore the test project"
+      # below puts them back. Inputs go through the environment, never into the script text.
+      - name: Configure the test project
+        shell: bash
+        env:
+          DEFINES: ${{ inputs.defines }}
+          UNITASK_VERSION: ${{ inputs.unitaskVersion }}
+        run: |
+          python3 .github/scripts/configure_test_project.py "$PROJECT_PATH" \
+            --defines "$DEFINES" --unitask "$UNITASK_VERSION"
+          git --no-pager diff --stat -- "$PROJECT_PATH"
+
+      # --------------------------------------------------------------------- #
+      # 2-d. Cache & run the Unity test-runner
       # --------------------------------------------------------------------- #
       - uses: actions/cache@v4
         with:
           path: |
             ${{ inputs.projectPath }}/Library
             ~/.cache/unity3d
-          key: ${{ inputs.unityVersion }} ${{ inputs.testMode }} on ${{ matrix.platform }}
+          # Content-based key: cache entries are immutable, so a fixed key would
+          # never be refreshed. restore-keys falls back to the newest prior cache
+          # for this config so Unity only reimports what changed.
+          # The variant is part of the key: a Library built with UniTask or other defines must never
+          # be restored into a run without them. hashFiles sees the files as configured above.
+          key: Library-${{ inputs.unityVersion }}-${{ inputs.testMode }}-${{ inputs.variant }}-${{ matrix.platform }}-${{ hashFiles(format('{0}/Assets/**', inputs.projectPath), format('{0}/Packages/**', inputs.projectPath), format('{0}/ProjectSettings/**', inputs.projectPath), 'Unity-Data-Shards/Assets/root/**') }}
+          restore-keys: |
+            Library-${{ inputs.unityVersion }}-${{ inputs.testMode }}-${{ inputs.variant }}-${{ matrix.platform }}-
 
       - name: Generate custom image name
         id: custom_image
         run: echo "image=unityci/editor:ubuntu-${{ inputs.unityVersion }}-${{ matrix.platform }}-3" >> $GITHUB_OUTPUT
         shell: bash
 
-      - uses: game-ci/unity-test-runner@v4
+      # The Editor on GitHub's Linux runners sometimes dies from a signal (137: killed, out of memory; 139:
+      # segfault, often while shutting down after the tests), and a rerun of the job passes. So this attempt may
+      # fail without failing the job: "Check for a Unity crash" reruns it once when Unity reported no failed tests;
+      # real failures fail the job right away ("Fail on test failures").
+      # Pinned: v4.4.0 (what @v4 points to) looks up the newest game-ci/cli through an unauthenticated GitHub API
+      # call that fails with 403 under the shared rate limit. Fixed by game-ci/unity-test-runner#332, unreleased
+      # as of 2026-11-24: move to the first 4.4.x that includes it.
+      - uses: game-ci/unity-test-runner@v4.3.2
         id: tests
+        continue-on-error: true
         env:
           UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
           UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
@@ -83,13 +164,106 @@ jobs:
           testMode: ${{ inputs.testMode }}
           customImage: ${{ steps.custom_image.outputs.image }}
           githubToken: ${{ secrets.GITHUB_TOKEN }}
-          checkName: ${{ inputs.unityVersion }} ${{ inputs.testMode }} ${{ matrix.platform }} Test Results
-          artifactsPath: artifacts-${{ inputs.unityVersion }}-${{ inputs.testMode }}-${{ matrix.platform }}
+          checkName: ${{ inputs.unityVersion }} ${{ inputs.testMode }} ${{ inputs.variant }} ${{ matrix.platform }} Test Results
+          artifactsPath: ${{ env.ARTIFACTS_PATH }}
           customParameters: -CI true -GITHUB_ACTIONS true
+
+      # The runner writes <testMode>-results.xml and Unity's log <testMode>.log into the artifacts path. Failed tests
+      # in the results are real failures. A Unity crash (its "Caught fatal signal" line) is retried once, even when
+      # the log also has `error CS` lines from an earlier compile it redid (seen on 2023.2: a segfault in the
+      # play mode domain reload, after a successful compile). Compile errors without a crash are real failures.
+      # Anything else (no results, or results without failures: Unity was killed) is retried once.
+      - name: Check for a Unity crash
+        id: crash
+        if: steps.tests.outcome == 'failure'
+        shell: bash
+        env:
+          TEST_MODE: ${{ inputs.testMode }}
+        run: |
+          results="$ARTIFACTS_PATH/$TEST_MODE-results.xml"
+          log="$ARTIFACTS_PATH/$TEST_MODE.log"
+          failed=""
+          if [ -f "$results" ]; then
+            failed=$(grep -m1 '<test-run' "$results" | grep -o ' failed="[0-9]*"' | grep -o '[0-9]\+' || true)
+          fi
+
+          if [ -n "$failed" ] && [ "$failed" -gt 0 ]; then
+            echo "$failed failed test(s): no retry."
+            echo "retry=false" >> "$GITHUB_OUTPUT"
+          elif [ -f "$log" ] && grep -q 'Caught fatal signal' "$log"; then
+            echo "::warning::Unity crashed (failed: ${failed:-no results}): retrying once."
+            grep -n -m5 'Caught fatal signal\|error CS[0-9]' "$log" || true
+            echo "retry=true" >> "$GITHUB_OUTPUT"
+            # A killed Editor leaves its lock file behind, and the next Editor would refuse the project.
+            sudo rm -rf "$PROJECT_PATH/Temp"
+          elif [ -f "$log" ] && grep -q 'error CS[0-9]' "$log"; then
+            echo "Compile errors in the Unity log: no retry."
+            echo "retry=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Unity failed without failed tests (failed: ${failed:-no results}; crash or kill?): retrying once."
+            if [ -f "$log" ]; then grep -n -i -m5 'signal\|crash' "$log" || true; fi
+            echo "retry=true" >> "$GITHUB_OUTPUT"
+            # A killed Editor leaves its lock file behind, and the next Editor would refuse the project.
+            sudo rm -rf "$PROJECT_PATH/Temp"
+          fi
+
+      - uses: game-ci/unity-test-runner@v4.3.2
+        id: tests_retry
+        if: steps.crash.outputs.retry == 'true'
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+        with:
+          projectPath: ${{ inputs.projectPath }}
+          unityVersion: ${{ inputs.unityVersion }}
+          testMode: ${{ inputs.testMode }}
+          customImage: ${{ steps.custom_image.outputs.image }}
+          githubToken: ${{ secrets.GITHUB_TOKEN }}
+          checkName: ${{ inputs.unityVersion }} ${{ inputs.testMode }} ${{ inputs.variant }} ${{ matrix.platform }} Test Results (retry)
+          artifactsPath: ${{ env.ARTIFACTS_PATH }}-retry
+          customParameters: -CI true -GITHUB_ACTIONS true
+
+      - name: Fail on test failures
+        if: steps.tests.outcome == 'failure' && steps.crash.outputs.retry != 'true'
+        shell: bash
+        run: |
+          echo "::error::Unity tests failed (see the attempt's test results); not a crash, so no retry."
+          exit 1
+
+      # --------------------------------------------------------------------- #
+      # 2-e. Restore the test project
+      # --------------------------------------------------------------------- #
+      # Always runs, also after a failure, and before the cache is saved (the cache action saves in
+      # its post step, at the end of the job): the tracked files go back to what is committed and
+      # UniTask leaves the project, so nothing of this variant outlives the run. Unity runs in
+      # Docker as root, so the files are taken back first.
+      - name: Restore the test project
+        if: always()
+        shell: bash
+        run: |
+          sudo chown -R "$(id -u):$(id -g)" "$PROJECT_PATH/Packages" "$PROJECT_PATH/ProjectSettings"
+          git checkout -- "$PROJECT_PATH/Packages/manifest.json" "$PROJECT_PATH/ProjectSettings/ProjectSettings.asset"
+
+          # The lock file is generated (not tracked) and would pin UniTask for the next resolve.
+          sudo rm -f "$PROJECT_PATH/Packages/packages-lock.json"
+
+          if [ -d "$PROJECT_PATH/Library/PackageCache" ]; then
+            sudo find "$PROJECT_PATH/Library/PackageCache" -maxdepth 1 -name 'com.cysharp.unitask*' -exec rm -rf {} +
+          fi
+
+          if grep -q 'com.cysharp.unitask"[[:space:]]*:' "$PROJECT_PATH/Packages/manifest.json"; then
+            echo "::error::UniTask is still a dependency of $PROJECT_PATH after the cleanup."
+            exit 1
+          fi
+
+          git --no-pager status --short -- "$PROJECT_PATH"
 
       # --------------------------------------------------------------------- #
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: Test results for ${{ inputs.unityVersion }} ${{ inputs.testMode }} on ${{ matrix.platform }}
-          path: ${{ steps.tests.outputs.artifactsPath }}
+          name: Test results for ${{ inputs.unityVersion }} ${{ inputs.testMode }} ${{ inputs.variant }} on ${{ matrix.platform }}
+          path: |
+            ${{ env.ARTIFACTS_PATH }}
+            ${{ env.ARTIFACTS_PATH }}-retry

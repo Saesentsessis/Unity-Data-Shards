@@ -21,7 +21,9 @@ namespace Saesentsessis.Persistence.Core
 	{
 		/// <summary>
 		/// If true, SaveManager must provide blobs for ALL shards on every save.
-		/// If false, only dirty shard blobs are passed.
+		/// If false, it passes the blobs of dirty shards, plus those of clean shards the layout does
+		/// not report through <see cref="IIncrementalSaveLayout"/> (every shard when the layout does
+		/// not implement that interface).
 		/// </summary>
 		/// <remarks>
 		/// Returning false takes on the same obligation as

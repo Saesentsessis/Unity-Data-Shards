@@ -73,11 +73,98 @@ namespace Saesentsessis.Persistence.Tests
 			// Path.Combine performs no normalisation, so "../../x" survives it intact and would pass
 			// a prefix test on the combined string while resolving somewhere else entirely.
 			Assert.Throws<InvalidPathException>(() => _storage.ExistsAsync("../escaped"));
-			Assert.Throws<InvalidPathException>(() => _storage.ExistsAsync("..\\escaped"));
 			Assert.Throws<InvalidPathException>(() => _storage.ExistsAsync("a/../../escaped"));
 			Assert.Throws<InvalidPathException>(() => _storage.ExistsAsync("a/b/../../../escaped"));
 			Assert.Throws<InvalidPathException>(() => _storage.ExistsAsync("/absolute/unix/style"));
 		}
+
+		[TestCase("..\\escaped", TestName = "BackslashKey_Traversal_IsRejectedOnEveryPlatform")]
+		[TestCase("slot\\shard", TestName = "BackslashKey_Nested_IsRejectedOnEveryPlatform")]
+		[TestCase("\\leading", TestName = "BackslashKey_Leading_IsRejectedOnEveryPlatform")]
+		[TestCase("trailing\\", TestName = "BackslashKey_Trailing_IsRejectedOnEveryPlatform")]
+		[TestCase("a/b\\c", TestName = "BackslashKey_MixedWithForwardSlash_IsRejectedOnEveryPlatform")]
+		public void BackslashKey_IsRejected(string key)
+		{
+			// Unconditional on purpose: no platform check. A backslash is a separator on Windows and
+			// a file name character elsewhere, and on Android a file named with one could be written
+			// but not read back (the read failed with "Could not open file"), so the key is refused
+			// by name everywhere rather than left to what each platform makes of it.
+			var exception = Assert.Throws<InvalidPathException>(() => _storage.ExistsAsync(key));
+
+			StringAssert.Contains("backslash", exception.Message);
+		}
+
+		[Test]
+		public void ForwardSlashKey_NestsOnEveryPlatform()
+		{
+			// The portable way to nest, and what MultiFileSaveLayout's shard keys use.
+			Assert.DoesNotThrow(() => _storage.ExistsAsync("slot/shard"));
+			Assert.DoesNotThrow(() => _storage.ExistsAsync("a/b/c"));
+		}
+
+		[Test]
+		public void ExtensionWithABackslash_IsRejectedOnEveryPlatform()
+		{
+			Assert.Throws<InvalidPathException>(() => new Storage.FileStorage(_directory, "sa\\ve"));
+		}
+
+		[UnityTest]
+		public IEnumerator BackslashKey_WritesNothingAnywhere() => AsyncTest.Run(async () =>
+		{
+			// Where the key would land if the backslash were honored as a separator and nothing
+			// confined it: beside the save root, under the name the key ends with.
+			var escaped = Path.Combine(Directory.GetParent(_directory).FullName, "escaped.save");
+			Assert.IsFalse(File.Exists(escaped), "Left over from an earlier run; the test cannot tell anything.");
+
+			var data = Bytes(1, 2, 3);
+			var rejected = false;
+
+			try
+			{
+				await _storage.WriteAsync("..\\escaped", data);
+			}
+			catch (InvalidPathException)
+			{
+				rejected = true;
+			}
+			finally
+			{
+				data.Dispose();
+			}
+
+			var created = Directory.Exists(_directory)
+				? Directory.GetFiles(_directory, "*", SearchOption.AllDirectories).Length
+				: 0;
+
+			Assert.IsTrue(rejected, "A write must refuse the key as every other operation does.");
+			Assert.IsFalse(File.Exists(escaped), "Nothing may appear next to the save root.");
+			Assert.AreEqual(0, created, "A refused key must not create a file, the root included.");
+		});
+
+		[UnityTest]
+		public IEnumerator BackslashKey_IsRefusedByEveryOperation() => AsyncTest.Run(async () =>
+		{
+			// One rule for the whole storage: a key that cannot be written must not be half-usable.
+			const string key = "legacy\\save";
+			var refused = 0;
+
+			try { await _storage.ExistsAsync(key); }
+			catch (InvalidPathException) { refused++; }
+
+			try { (await _storage.TryReadAsync(key, Allocator.Persistent)).Dispose(); }
+			catch (InvalidPathException) { refused++; }
+
+			try { await _storage.DeleteAsync(key); }
+			catch (InvalidPathException) { refused++; }
+
+			var data = Bytes(1);
+
+			try { await _storage.WriteAsync(key, data); }
+			catch (InvalidPathException) { refused++; }
+			finally { data.Dispose(); }
+
+			Assert.AreEqual(4, refused);
+		});
 
 		[Test]
 		public void BareDotDotKey_StaysInsideTheRoot()

@@ -51,6 +51,40 @@ namespace Saesentsessis.Persistence.Threading
 		public static bool IsMainThread => PlayerLoopHelper.IsMainThread;
 
 		public static YieldAwaitable Yield() => UniTask.Yield();
+
+		/// <summary>
+		/// Takes <paramref name="semaphore"/>, completing synchronously when it is free.
+		/// </summary>
+		/// <remarks>
+		/// <para>
+		/// Not <c>semaphore.WaitAsync(cancellation).AsUniTask()</c>: that conversion completes through
+		/// a continuation scheduled on the current <see cref="SynchronizationContext"/> even when the
+		/// wait had already finished. Measured, an uncontended entry cost one whole frame (and 400 to
+		/// 800 bytes of garbage), and from a thread with no context — any pool thread — it threw
+		/// "The current SynchronizationContext may not be used as a TaskScheduler".
+		/// </para>
+		/// <para>
+		/// A contended wait resumes like any awaited <see cref="System.Threading.Tasks.Task"/>: on
+		/// the main thread for a caller that awaited there, on the pool otherwise.
+		/// </para>
+		/// </remarks>
+		internal static UniTask WaitAsync(SemaphoreSlim semaphore, CancellationToken cancellation)
+		{
+			// Checked first so a cancelled token never takes the gate, as SemaphoreSlim.WaitAsync
+			// itself guarantees.
+			if (cancellation.IsCancellationRequested)
+				return UniTask.FromCanceled(cancellation);
+
+			if (semaphore.Wait(0))
+				return UniTask.CompletedTask;
+
+			return WaitContendedAsync(semaphore, cancellation);
+		}
+
+		private static async UniTask WaitContendedAsync(SemaphoreSlim semaphore, CancellationToken cancellation)
+		{
+			await semaphore.WaitAsync(cancellation);
+		}
 #else
 		public static Task CompletedTask => Task.CompletedTask;
 
@@ -85,6 +119,13 @@ namespace Saesentsessis.Persistence.Threading
 		public static bool IsMainThread => PersistenceMainThreadDispatcher.IsMainThread;
 
 		public static System.Runtime.CompilerServices.YieldAwaitable Yield() => Task.Yield();
+
+		/// <summary>
+		/// Takes <paramref name="semaphore"/>. A free semaphore already returns a completed task
+		/// here, so there is nothing to add; the method exists so callers need no backend switch.
+		/// </summary>
+		internal static Task WaitAsync(SemaphoreSlim semaphore, CancellationToken cancellation)
+			=> semaphore.WaitAsync(cancellation);
 #endif
 
 #if UNITY_WEBGL

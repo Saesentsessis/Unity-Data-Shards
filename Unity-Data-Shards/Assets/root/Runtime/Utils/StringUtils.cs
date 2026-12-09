@@ -33,6 +33,10 @@ namespace Saesentsessis.Persistence.Utils
 				if (symbolsSpan.StartsWith(keywordSpan, StringComparison.Ordinal) == false)
 					continue;
 
+				// Reject partial matches on the left (e.g., matching "B" inside "AB")
+				if (index > 0 && symbols[index - 1] != ';')
+					continue;
+
 				var length = keyword.Length;
 				
 				if (index + length < symbols.Length)
