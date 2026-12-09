@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.1] - Unreleased
+
+### Documentation
+
+- **Added:** a reference page per type in the package's `Documentation~` folder (`SaveManager`, `IDataShard`, `ShardStore`, `SerializableGuid`, serializers, both layouts and custom layouts, `FileStorage`, `PlayerPrefsStorage`, `CloudSaveStorage`, `TransformStorage` and the transforms, custom storages, migrations, the import pipeline, `SaveSlotBrowser`, the Save Viewer, descriptors), plus a technical deep dive and a performance page. The README keeps the overview, Quick Start and installation, and links each type to its page from the Key Types tables.
+- **Added:** how to save structs: wrap them in one class shard that indexes them by their own ids (`IDataShard` page, "Saving structs"), with what that costs.
+- `package.json` now carries `documentationUrl`, `changelogUrl` and `licensesUrl`.
+
 ## [0.7.0] - 2026-12-08
 
 ### Changed

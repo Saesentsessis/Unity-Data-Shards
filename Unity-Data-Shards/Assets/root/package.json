@@ -20,6 +20,9 @@
     ],
     "version": "0.7.0",
     "unity": "2022.3",
+    "documentationUrl": "https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/README.md",
+    "changelogUrl": "https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/CHANGELOG.md",
+    "licensesUrl": "https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/LICENSE",
     "description": "Performance-first save-system abstraction: GUID-identified data shards flowing through a zero-copy arena pipeline into pluggable serializers, layouts, and storage backends. Incremental saves, xxHash3-checksummed envelopes, blob-level schema migrations, a reversible compression/encryption transform chain, and slot listing for load-game screens.",
     "dependencies": {
         "com.unity.collections": "2.1.4",
