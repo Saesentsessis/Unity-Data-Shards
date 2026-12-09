@@ -25,8 +25,9 @@ namespace Saesentsessis.Persistence.Configuration.Storage.Transforms
 	/// it buys is real tamper detection, which the envelope's unkeyed checksum cannot provide.
 	/// </para>
 	/// <para>
-	/// The transform returned is <see cref="IDisposable"/> and this descriptor does not own it;
-	/// <c>TransformStorage</c> will not dispose it either. It is your responsibility.
+	/// The transform returned is <see cref="IDisposable"/> and this descriptor does not own it. Handed to
+	/// a <c>TransformStorage</c> (as <c>TransformStorageDescriptor</c> does), it belongs to that storage
+	/// and is disposed with it; a transform you use on its own is yours to dispose.
 	/// </para>
 	/// </remarks>
 	[Serializable]

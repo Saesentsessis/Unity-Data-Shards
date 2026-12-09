@@ -243,6 +243,11 @@ namespace Saesentsessis.Persistence.Storage
 
 		public BoolTask ExistsAsync(string key, CancellationToken cancellation = default)
 		{
+#if UNITY_WEBGL && !UNITY_EDITOR
+			// A fresh page's filesystem is empty until IndexedDB is pulled in: without this, a slot
+			// saved in an earlier visit reads as absent until something else mounts the root.
+			return ExistsWebGLAsync(key, cancellation);
+#else
 			var path = ResolvePath(key);
 
 			return PersistenceTask.RunOnThreadPool(
@@ -250,7 +255,20 @@ namespace Saesentsessis.Persistence.Storage
 				path,
 				cancellation
 			);
+#endif
 		}
+
+#if UNITY_WEBGL && !UNITY_EDITOR
+		private async BoolTask ExistsWebGLAsync(string key, CancellationToken cancellation)
+		{
+			await Storage.WebGL.WebGLFileSystem.EnsureMountedAsync(_rootDirectory);
+
+			cancellation.ThrowIfCancellationRequested();
+
+			var path = ResolvePath(key);
+			return File.Exists(path) || File.Exists(path + BackupSuffix);
+		}
+#endif
 
 		public TaskType DeleteAsync(string key, CancellationToken cancellation = default)
 		{
@@ -282,6 +300,11 @@ namespace Saesentsessis.Persistence.Storage
 
 						File.Delete(extraPath);
 					}
+					catch (DirectoryNotFoundException)
+					{
+						// File.Delete ignores a missing file but, on Mono, throws for a missing folder. No
+						// folder means nothing to delete, which IStorage defines as a no-op.
+					}
 					finally
 					{
 						gate.Exit();
@@ -310,6 +333,10 @@ namespace Saesentsessis.Persistence.Storage
 				File.Delete(path);
 				File.Delete(path + BackupSuffix);
 				File.Delete(path + ".tmp");
+			}
+			catch (DirectoryNotFoundException)
+			{
+				// No folder, nothing to delete (see DeleteAsync).
 			}
 			finally
 			{
@@ -403,6 +430,10 @@ namespace Saesentsessis.Persistence.Storage
 			if (destination == null)
 				throw new ArgumentNullException(nameof(destination));
 
+#if UNITY_WEBGL && !UNITY_EDITOR
+			// Same as ExistsAsync: list only once the saved files are back in the filesystem.
+			return PopulateWebGLAsync(destination, cancellation);
+#else
 			// A directory walk is blocking I/O, so it goes to the pool like every other operation on
 			// this backend. `destination` is appended to from that thread; the caller is awaiting and
 			// must not touch the list until it completes, which is the same contract as WriteAsync's.
@@ -410,7 +441,19 @@ namespace Saesentsessis.Persistence.Storage
 				static state => Enumerate(state._rootDirectory, state._fileExtension, state.destination),
 				(_rootDirectory, _fileExtension, destination),
 				cancellation);
+#endif
 		}
+
+#if UNITY_WEBGL && !UNITY_EDITOR
+		private async IntTask PopulateWebGLAsync(IList<StorageKeyInfo> destination, CancellationToken cancellation)
+		{
+			await Storage.WebGL.WebGLFileSystem.EnsureMountedAsync(_rootDirectory);
+
+			cancellation.ThrowIfCancellationRequested();
+
+			return Enumerate(_rootDirectory, _fileExtension, destination);
+		}
+#endif
 
 		private static int Enumerate(string rootDirectory, string fileExtension, IList<StorageKeyInfo> destination)
 		{

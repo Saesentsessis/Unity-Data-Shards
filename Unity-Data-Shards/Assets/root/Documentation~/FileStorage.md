@@ -108,15 +108,17 @@ session.
 > var storage = new FileStorage("/idbfs/your-game-a7f3c1");   // any stable, unique id
 > ```
 >
-> The package mounts that folder itself. Choose the id once and never change it: changing it loses saves the same way
+> Unity (checked on 2022.3 and 6) already stores `/idbfs` as a whole in IndexedDB and loads it at startup, so the
+> folder needs no mount of its own; where Unity stores only its own subfolder, the package mounts the pinned folder
+> itself. Choose the id once and never change it: changing it loses saves the same way
 > a new URL does. A root that is neither under `persistentDataPath` nor under `/idbfs/` is memory-only, and logs a
 > warning saying so.
 
-> [!WARNING]
-> **With a pinned root, read before you check or list.** The pinned folder is mounted and loaded from IndexedDB by the
-> first read, write or delete. `ExistsAsync` and `PopulateAsync` don't do that, so called first on a fresh page they
-> see an empty folder: a "Continue" button checked with `SaveManager.ExistsAsync` at startup reports no save. With the
-> default root (`persistentDataPath`) Unity loads the folder at startup and this doesn't apply.
+> [!NOTE]
+> **A pinned root is loaded on first use.** Whichever call comes first on a fresh page (read, write, delete,
+> `ExistsAsync` or listing) mounts the folder and loads it from IndexedDB before it looks, so a "Continue" button
+> checked with `SaveManager.ExistsAsync` at startup sees the save. (Before 0.7.1, `ExistsAsync` and listing skipped
+> that step and saw an empty folder.) With the default root (`persistentDataPath`) Unity loads the folder at startup.
 
 ## Properties
 

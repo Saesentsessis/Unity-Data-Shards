@@ -64,8 +64,9 @@ Shown for the selected slot once its header is read:
 | Checksum        | The stored xxHash3-64 checksum, in hex.                 |
 
 When the header can't be decoded the panel shows why instead: no data under the key, not a Data Shards save, a
-format version this build can't read, or (for a corrupted save and for one that couldn't be read or decrypted)
-"The envelope failed its checksum or could not be decoded."
+format version this build can't read, a corrupted save ("The envelope failed its checksum or could not be
+decoded."), or data that couldn't be read at all, through an I/O or permission error or a transform such as
+decryption that rejected it.
 
 ## Messages
 

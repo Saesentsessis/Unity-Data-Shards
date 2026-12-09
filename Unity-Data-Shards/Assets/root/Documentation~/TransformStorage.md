@@ -49,9 +49,10 @@ var manager = new SaveManager(new UnityJsonSerializer(), new SingleFileSaveLayou
 > one owner to dispose a transform.
 
 > [!NOTE]
-> **One operation at a time per instance.** The storage reuses two internal buffers for every call, so it isn't
-> thread-safe. `SaveManager` runs one operation per slot; operations on different slots through one `TransformStorage`
-> must not overlap either. Two `SaveManager`s on the same storage instance are not supported.
+> **Overlapping operations are safe.** The chain runs through pairs of native buffers that the storage pools and
+> reuses. A write keeps its pair until the inner storage has finished with the bytes, so saves to different slots
+> through one `TransformStorage` can run at the same time; each overlapping write takes its own pair, which then stays
+> in the pool. (Before 0.7.1, overlapping writes shared one buffer and could store each other's bytes.)
 
 ### Memory
 
@@ -111,7 +112,7 @@ var storage = new TransformStorage(new FileStorage(), new XorTransform(0x5A3C96E
 - **Constructors** take the pattern as a `byte`, `int`, `uint`, `long`, `ulong`, `int2`-`int4`, `uint2`-`uint4`,
   `v128`, `v256` or a `ReadOnlySpan<byte>` of any length. Patterns of 1, 2, 4, 8, 16 or 32 bytes take the fastest
   path.
-- **An empty or all-zero pattern throws `ArgumentException`.** It would mask nothing.
+- **An empty or all-zero pattern throws `ArgumentException`.** It would store the data unmasked.
 - **It is `IDisposable`**: the pattern lives in native memory, and the owning `TransformStorage` frees it.
 
 > [!WARNING]

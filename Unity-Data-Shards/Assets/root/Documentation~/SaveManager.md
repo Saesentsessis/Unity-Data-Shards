@@ -147,6 +147,7 @@ manager reuse its cached envelope.
 
 | Failure                                                 | Exception                                                |
 |---------------------------------------------------------|----------------------------------------------------------|
+| Null serializer or layout (constructor)                 | `ArgumentNullException`                                  |
 | Null or empty slot (every call)                         | `ArgumentNullException`                                  |
 | The manager was disposed (every call)                   | `ObjectDisposedException`                                |
 | The slot holds no save                                  | `InvalidOperationException` ("No save found for slot …") |

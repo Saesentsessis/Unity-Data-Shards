@@ -25,17 +25,22 @@ namespace Saesentsessis.Persistence.Storage
 	/// backend automatically — SaveManager and layouts are untouched.
 	/// </summary>
 	/// <remarks>
-	/// The two internal arenas are reused across calls, so one write/read may be in
-	/// flight at a time per instance. Not thread-safe by design.
+	/// The chain runs through pairs of native buffers that are pooled and reused, so a steady stream
+	/// of saves allocates nothing. A write keeps its pair until the inner storage has finished with
+	/// the transformed bytes; a write that overlaps another one, for example a save to another slot,
+	/// takes a second pair, which then stays in the pool. Peak memory is therefore two buffers of the
+	/// largest transformed value per write that was in flight at once.
 	/// </remarks>
 	public sealed class TransformStorage : IStorage, IListableStorage
 	{
 		private readonly IStorage _inner;
 		private readonly IStorageTransform[] _transforms;
 
-		// Ping-pong arenas: step N reads the previous step's buffer while writing the other.
-		private NativeListBufferWriter _frontBuffer;
-		private NativeListBufferWriter _backBuffer;
+		// Ping-pong buffer pairs: step N reads one buffer of a pair while writing the other. A write
+		// holds its pair across the inner storage's await, so overlapping writes each need their
+		// own; finished pairs come back here. Locked because a write can finish on a pool thread.
+		private readonly Stack<BufferPair> _pairs = new();
+		private bool _isDisposed;
 
 		/// <summary>
 		/// Wraps <paramref name="inner"/> in a transform chain that this storage owns.
@@ -99,12 +104,16 @@ namespace Saesentsessis.Persistence.Storage
 			if (!inner.Found)
 				return StorageReadResult.NotFound;
 
+			// Synchronous from here on, so the pair is back in the pool before anything else runs.
+			var pair = RentPair();
+
 			try
 			{
-				return new StorageReadResult(ReverseChain(inner.Data, allocator));
+				return new StorageReadResult(ReverseChain(inner.Data, allocator, pair));
 			}
 			finally
 			{
+				ReturnPair(pair);
 				inner.Data.Dispose();
 			}
 		}
@@ -117,10 +126,19 @@ namespace Saesentsessis.Persistence.Storage
 				return;
 			}
 
-			// The arena backing `transformed` is an instance field, so it satisfies the
-			// IStorage lifetime contract: it stays valid until the inner write completes.
-			var transformed = ApplyChain(data);
-			await _inner.WriteAsync(key, transformed, cancellation);
+			// `transformed` lives in the rented pair, which this write keeps until the inner write has
+			// completed: the IStorage lifetime contract. Another write meanwhile rents its own pair.
+			var pair = RentPair();
+
+			try
+			{
+				var transformed = ApplyChain(data, pair);
+				await _inner.WriteAsync(key, transformed, cancellation);
+			}
+			finally
+			{
+				ReturnPair(pair);
+			}
 		}
 
 		/// <inheritdoc />
@@ -153,10 +171,13 @@ namespace Saesentsessis.Persistence.Storage
 
 		public void Dispose()
 		{
-			_frontBuffer?.Dispose();
-			_backBuffer?.Dispose();
-			_frontBuffer = null;
-			_backBuffer = null;
+			lock (_pairs)
+			{
+				_isDisposed = true;
+
+				while (_pairs.Count > 0)
+					_pairs.Pop().Dispose();
+			}
 
 			// The chain belongs to this storage, so it goes with it. Prohibiting a shared transform
 			// is what makes ownership unambiguous — there is only ever one owner to dispose it.
@@ -170,14 +191,53 @@ namespace Saesentsessis.Persistence.Storage
 		}
 
 		// Span locals are forbidden in async methods; the chains run in these sync helpers.
-		private NativeArray<byte> ApplyChain(NativeArray<byte> data)
+		/// <summary>Buffer pairs in the pool. Test-only: proves reuse and growth under overlap.</summary>
+		internal int PooledBufferPairs
+		{
+			get
+			{
+				lock (_pairs)
+					return _pairs.Count;
+			}
+		}
+
+		private BufferPair RentPair()
+		{
+			lock (_pairs)
+			{
+				if (_isDisposed)
+					throw new ObjectDisposedException(nameof(TransformStorage));
+
+				if (_pairs.Count > 0)
+					return _pairs.Pop();
+			}
+
+			return new BufferPair();
+		}
+
+		private void ReturnPair(BufferPair pair)
+		{
+			lock (_pairs)
+			{
+				// A write that outlived Dispose returns into a released pool: free it instead.
+				if (_isDisposed == false)
+				{
+					_pairs.Push(pair);
+					return;
+				}
+			}
+
+			pair.Dispose();
+		}
+
+		private NativeArray<byte> ApplyChain(NativeArray<byte> data, BufferPair pair)
 		{
 			var src = data.AsReadOnlySpan();
 			NativeListBufferWriter dst = null;
 
 			foreach (var transform in _transforms)
 			{
-				dst = Alternate(dst, src.Length);
+				dst = pair.Alternate(dst, src.Length);
 				dst.Clear();
 				
 				transform.Apply(src, dst);
@@ -192,14 +252,14 @@ namespace Saesentsessis.Persistence.Storage
 			return dst!.AsArray();
 		}
 
-		private NativeArray<byte> ReverseChain(NativeArray<byte> data, Allocator allocator)
+		private NativeArray<byte> ReverseChain(NativeArray<byte> data, Allocator allocator, BufferPair pair)
 		{
 			var src = data.AsReadOnlySpan();
 			NativeListBufferWriter dst = null;
 
 			for (var i = _transforms.Length - 1; i >= 0; i--)
 			{
-				dst = Alternate(dst, src.Length);
+				dst = pair.Alternate(dst, src.Length);
 				dst.Clear();
 				_transforms[i].Reverse(src, dst);
 				src = dst.AsArray().AsReadOnlySpan();
@@ -211,15 +271,30 @@ namespace Saesentsessis.Persistence.Storage
 			return result;
 		}
 
-		private NativeListBufferWriter Alternate(NativeListBufferWriter previous, int capacityHint)
+		/// <summary>Two buffers the chain alternates between. Created lazily, grown in place, reused.</summary>
+		private sealed class BufferPair : IDisposable
 		{
-			if (previous == null)
-				return _frontBuffer ??= new NativeListBufferWriter(Math.Max(capacityHint, 4096), Allocator.Persistent);
+			private NativeListBufferWriter _front;
+			private NativeListBufferWriter _back;
 
-			if (ReferenceEquals(previous, _frontBuffer))
-				return _backBuffer ??= new NativeListBufferWriter(Math.Max(capacityHint, 4096), Allocator.Persistent);
+			public NativeListBufferWriter Alternate(NativeListBufferWriter previous, int capacityHint)
+			{
+				if (previous == null)
+					return _front ??= new NativeListBufferWriter(Math.Max(capacityHint, 4096), Allocator.Persistent);
 
-			return _frontBuffer;
+				if (ReferenceEquals(previous, _front))
+					return _back ??= new NativeListBufferWriter(Math.Max(capacityHint, 4096), Allocator.Persistent);
+
+				return _front;
+			}
+
+			public void Dispose()
+			{
+				_front?.Dispose();
+				_back?.Dispose();
+				_front = null;
+				_back = null;
+			}
 		}
 	}
 }

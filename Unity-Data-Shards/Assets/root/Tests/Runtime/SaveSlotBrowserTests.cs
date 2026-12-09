@@ -30,6 +30,10 @@ namespace Saesentsessis.Persistence.Tests
 {
 	public class SaveSlotBrowserTests
 	{
+		// Real shard keys end in 32 hex characters; the layout recognizes them by exactly that.
+		private const string ShardA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+		private const string ShardB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
 		private static byte[] Payload(int length, int seed = 0)
 		{
 			var bytes = new byte[length];
@@ -50,8 +54,8 @@ namespace Saesentsessis.Persistence.Tests
 			var browser = new SaveSlotBrowser(storage, new MultiFileSaveLayout(storage));
 
 			Put(storage, "save1", 100);
-			Put(storage, "save1/aaaa", 10);
-			Put(storage, "save1/bbbb", 20);
+			Put(storage, $"save1/{ShardA}", 10);
+			Put(storage, $"save1/{ShardB}", 20);
 
 			var slots = new List<SaveSlotInfo>();
 			var count = await browser.PopulateAsync(slots);
@@ -72,7 +76,7 @@ namespace Saesentsessis.Persistence.Tests
 			var browser = new SaveSlotBrowser(storage, new MultiFileSaveLayout(storage));
 
 			Put(storage, "save1", 10);
-			Put(storage, "save1/aaaa", 10);
+			Put(storage, $"save1/{ShardA}", 10);
 
 			var slots = new List<SaveSlotInfo>();
 			await browser.PopulateAsync(slots);
@@ -91,7 +95,7 @@ namespace Saesentsessis.Persistence.Tests
 			var browser = new SaveSlotBrowser(storage, new MultiFileSaveLayout(storage));
 
 			Put(storage, "save1", 1);
-			Put(storage, "save1/aaaa", 2);
+			Put(storage, $"save1/{ShardA}", 2);
 			Put(storage, "save1x", 4);
 			Put(storage, "save2", 8);
 
@@ -112,13 +116,13 @@ namespace Saesentsessis.Persistence.Tests
 		{
 			// The case a plain ordinal sort of whole keys gets wrong, and the reason the browser
 			// sorts through the mapper instead. '-' (0x2D) and '.' (0x2E) collate BELOW '/' (0x2F),
-			// so "save-1" sorts between "save" and "save/aaaa" and would split "save" into two
+			// so "save-1" sorts between "save" and "save/<shard>" and would split "save" into two
 			// entries. Slot names with a dash, a dot or a space are entirely ordinary.
 			var storage = new MemoryStorage();
 			var browser = new SaveSlotBrowser(storage, new MultiFileSaveLayout(storage));
 
 			Put(storage, "save", 1);
-			Put(storage, "save/aaaa", 2);
+			Put(storage, $"save/{ShardA}", 2);
 			Put(storage, "save-1", 4);
 			Put(storage, "autosave.2", 8);
 
@@ -157,7 +161,7 @@ namespace Saesentsessis.Persistence.Tests
 			var browser = new SaveSlotBrowser(storage, new MultiFileSaveLayout(storage));
 
 			Put(storage, "save1", 10);
-			Put(storage, "save1/aaaa", 10);
+			Put(storage, $"save1/{ShardA}", 10);
 
 			var slots = new List<SaveSlotInfo>();
 			await browser.PopulateAsync(slots);

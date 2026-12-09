@@ -226,6 +226,7 @@ The async API is the same with or without [UniTask](https://github.com/Cysharp/U
 Code that awaits the calls or holds the results in `var` compiles either way; code that names `Task` in a variable
 or field type has to change when UniTask is installed or removed.
 
-On WebGL there is only one thread. Work the package would hand to the thread pool (`FileStorage`'s file access, for
-example) runs inline there instead, because `Task.Run` would only queue it until the main thread yields. On WebGL the
-file system lives in memory, so that work is a memory copy, not a disk access.
+On WebGL there is only one thread. Work the package would hand to the thread pool (`FileStorage`'s file access, and
+serialization with a serializer that supports background serialization) runs inline there instead: a hop to the
+thread pool on a single-threaded page does not come back (`PersistenceTask.HasThreadPool` is false there). On WebGL
+the file system lives in memory, so the file work is a memory copy, not a disk access.

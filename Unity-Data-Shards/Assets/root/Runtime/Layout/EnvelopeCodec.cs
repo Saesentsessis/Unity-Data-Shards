@@ -123,9 +123,9 @@ namespace Saesentsessis.Persistence.Layout
 
 		/// <summary>
 		/// Appends the encoded envelope to the writer, single pass (no pre-sizing scan).
-		/// The checksum field is written as zero — the layout patches it via
-		/// <see cref="PatchChecksum"/> once the full buffer (envelope + any appended
-		/// payload) is assembled.
+		/// The checksum field is written with whatever the envelope holds, which is not yet the right
+		/// value: the layout overwrites it via <see cref="PatchChecksum"/> once the full buffer
+		/// (envelope + any appended payload) is assembled.
 		/// </summary>
 		public static void Write(in SaveEnvelope envelope, IBufferWriter<byte> writer)
 		{

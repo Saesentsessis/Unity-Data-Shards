@@ -30,6 +30,19 @@ namespace Saesentsessis.Persistence.Tests
 				Directory.Delete(_directory, recursive: true);
 		}
 
+		[UnityTest]
+		public IEnumerator Delete_OfAKeyWhoseFolderDoesNotExist_IsANoOp([Values("missing", "missing/nested/key")] string key)
+			=> AsyncTest.Run(async () =>
+		{
+			// IStorage promises that deleting an absent key does nothing. A multi-file delete reaches this
+			// for shard files whose folder is already gone, and a fresh install has no root folder at all.
+			Assert.IsFalse(Directory.Exists(_directory));
+
+			await _storage.DeleteAsync(key);
+
+			Assert.IsFalse(await _storage.ExistsAsync(key));
+		});
+
 		private static NativeArray<byte> Bytes(params byte[] values)
 			=> new NativeArray<byte>(values, Allocator.Persistent);
 

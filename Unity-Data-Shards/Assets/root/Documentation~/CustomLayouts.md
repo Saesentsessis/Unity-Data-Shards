@@ -135,7 +135,8 @@ development builds.
 - `slot.Length == storageKey.Length` means the key is the slot's own key, the one holding the envelope; a shorter
   slot means the key is one of the slot's other files.
 
-Single-file maps every key to itself. Multi-file returns the part before the first `/`.
+Single-file maps every key to itself. Multi-file returns the part before the last `/` when the last segment is
+32 hex characters (a shard file), and the whole key otherwise.
 
 ### Managed layouts
 

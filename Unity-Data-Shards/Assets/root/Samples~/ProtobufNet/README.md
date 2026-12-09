@@ -28,11 +28,12 @@ var manager = new SaveManager(serializer, new SingleFileSaveLayout(new FileStora
 ```
 
 Shard types do **not** need `[ProtoContract]` attributes — this serializer auto-registers each shard
-type's public instance fields and read/write properties on first use.
+type on first use the way Unity serializes it: public fields, private `[SerializeField]` fields and
+public read/write properties, skipping `[NonSerialized]` fields.
 
 > [!WARNING]
 > Protobuf is positional: field numbers are assigned from member metadata order. If you reorder,
-> remove, or change the type of a shard's public members between builds, old saves will decode
+> remove, or change the type of a shard's serialized members between builds, old saves will decode
 > incorrectly — treat such changes as a schema migration (`IShardMigration`). For explicit control,
 > annotate your shards with `[ProtoContract]` / `[ProtoMember(n)]` and construct the serializer with
 > your own `RuntimeTypeModel`.

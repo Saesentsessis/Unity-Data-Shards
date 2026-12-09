@@ -1,5 +1,6 @@
 using System;
 using System.Buffers;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Reflection;
 using Saesentsessis.Persistence.Core;
@@ -11,8 +12,9 @@ namespace Saesentsessis.Persistence.Serialization.ProtobufNet
 	/// <summary>
 	/// <see cref="ISerializer"/> backed by protobuf-net (v3, which is <see cref="IBufferWriter{T}"/>-
 	/// and span-native). Holds a private <see cref="RuntimeTypeModel"/> configured with the
-	/// <see cref="SerializableGuidSurrogate"/>; shard types are registered on first use with their
-	/// public instance members auto-mapped, so no <c>[ProtoContract]</c> attributes are required.
+	/// <see cref="SerializableGuidSurrogate"/>; shard types are registered on first use with Unity's
+	/// field rules (public fields, private <c>[SerializeField]</c> fields, public read/write properties;
+	/// <c>[NonSerialized]</c> skipped), so no <c>[ProtoContract]</c> attributes are required.
 	/// </summary>
 	/// <remarks>
 	/// Field numbers are assigned from member metadata order. Do NOT reorder or remove a shard's
@@ -22,7 +24,8 @@ namespace Saesentsessis.Persistence.Serialization.ProtobufNet
 	public sealed class ProtobufNetSerializer : ISerializer
 	{
 		private readonly RuntimeTypeModel _model;
-		private readonly HashSet<Type> _registered = new();
+		// Concurrent: read without the lock below while another thread may be adding under it.
+		private readonly ConcurrentDictionary<Type, bool> _registered = new();
 		private readonly object _gate = new();
 
 		public ProtobufNetSerializer(RuntimeTypeModel model = null)
@@ -53,17 +56,20 @@ namespace Saesentsessis.Persistence.Serialization.ProtobufNet
 			return _model.Deserialize(type, data, null, null);
 		}
 
-		/// <summary>Registers a shard type with public-member inference (protobuf-net has no runtime ImplicitFields toggle).</summary>
+		/// <summary>
+		/// Registers a shard type the way Unity serializes it: public fields, private <c>[SerializeField]</c> fields and
+		/// public read/write properties (protobuf-net has no runtime ImplicitFields toggle).
+		/// </summary>
 		private void EnsureRegistered(Type type)
 		{
-			if (_registered.Contains(type))
+			if (_registered.ContainsKey(type))
 				return;
 
 			lock (_gate)
 			{
-				if (_registered.Contains(type) || _model.IsDefined(type))
+				if (_registered.ContainsKey(type) || _model.IsDefined(type))
 				{
-					_registered.Add(type);
+					_registered.TryAdd(type, true);
 					return;
 				}
 
@@ -93,7 +99,7 @@ namespace Saesentsessis.Persistence.Serialization.ProtobufNet
 				foreach (var member in members)
 					meta.Add(field++, member.Name);
 
-				_registered.Add(type);
+				_registered.TryAdd(type, true);
 			}
 		}
 	}

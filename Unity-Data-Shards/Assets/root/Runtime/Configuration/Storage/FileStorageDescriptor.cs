@@ -12,8 +12,9 @@ namespace Saesentsessis.Persistence.Configuration.Storage
 	/// <remarks>
 	/// Both fields feed straight into the constructor, which normalizes the root and confines every
 	/// key beneath it. A root left empty resolves to <c>Application.persistentDataPath</c>, which is
-	/// what a shipped game almost always wants; a relative root resolves against the process working
-	/// directory, and in the editor that is the Unity installation, not the project.
+	/// what a shipped game almost always wants. A relative root resolves against the process working
+	/// directory: the project folder in the editor, and something platform-dependent in a player, so
+	/// use an absolute root (or none) for anything that ships.
 	/// </remarks>
 	[Serializable]
 	public sealed class FileStorageDescriptor : IStorageDescriptor

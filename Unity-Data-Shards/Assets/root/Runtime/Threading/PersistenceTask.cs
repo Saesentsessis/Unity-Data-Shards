@@ -17,6 +17,16 @@ namespace Saesentsessis.Persistence.Threading
 	/// </summary>
 	public static class PersistenceTask
 	{
+		/// <summary>
+		/// Whether work can actually leave the calling thread. False on WebGL, which is single-threaded:
+		/// a hop to the thread pool there does not come back, so code that would make one runs inline.
+		/// </summary>
+#if UNITY_WEBGL && !UNITY_EDITOR
+		public static bool HasThreadPool => false;
+#else
+		public static bool HasThreadPool => true;
+#endif
+
 #if PERSISTENCE_HAS_UNITASK
 		public static UniTask CompletedTask => UniTask.CompletedTask;
 

@@ -540,7 +540,7 @@ namespace Saesentsessis.Persistence.Editor.SaveViewer
 				if (_browser.CanList == false)
 				{
 					Fail($"{builtStorage.GetType().Name} cannot enumerate its keys, so its slots " +
-						"cannot be listed. PlayerPrefs is the usual case — it exposes no key listing.");
+						"cannot be listed: it does not implement IListableStorage.");
 					return;
 				}
 
@@ -748,13 +748,15 @@ namespace Saesentsessis.Persistence.Editor.SaveViewer
 			return (bytes / (1024f * 1024f)).ToString("0.##") + " MB";
 		}
 
-		private static string DescribeStatus(SaveSlotStatus status)
+		internal static string DescribeStatus(SaveSlotStatus status)
 		{
 			return status switch
 			{
 				SaveSlotStatus.Missing => "No data under this key.",
 				SaveSlotStatus.Foreign => "Not a Data Shards save — the format marker is absent.",
 				SaveSlotStatus.UnsupportedVersion => "Written by a format version this build cannot read.",
+				SaveSlotStatus.Unreadable => "The data could not be read: an I/O or permission error, or a transform " +
+					"(decryption, decompression) that rejected it.",
 				_ => "The envelope failed its checksum or could not be decoded."
 			};
 		}

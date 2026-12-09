@@ -41,10 +41,18 @@ namespace Saesentsessis.Persistence.Layout
 	/// the other order would leave a live envelope pointing at files that no longer exist.
 	/// </para>
 	/// <para>
-	/// Membership seen by neither a read nor a write in this session cannot be diffed — a slot
-	/// written by an older build, for instance — so orphans from before are still swept only by
-	/// <see cref="DeleteAsync"/>. Orphans cost disk space and nothing else: loads walk the
-	/// envelope's record list, so a file nothing points at is invisible to every read path.
+	/// A slot this instance has neither read nor written is looked up once, on its first save: the
+	/// previous envelope is read before the new one is written, so overwriting a slot without
+	/// loading it (a new game into an old slot) still removes the old game's files. Only an
+	/// unreadable previous envelope leaves them, and <see cref="DeleteAsync"/> removes those too
+	/// when the storage can list its keys. Orphans cost disk space (and, in the cloud, files
+	/// against a per-player cap) and nothing else: loads walk the envelope's record list, so a
+	/// file nothing points at is invisible to every read path.
+	/// </para>
+	/// <para>
+	/// Slot names may contain <c>'/'</c>, but the last segment of a slot name may not be 32 hex
+	/// characters: that is exactly what a shard file's key looks like, so such a slot could not be
+	/// told apart from another slot's shard file.
 	/// </para>
 	/// <para>
 	/// The same membership answers <see cref="GetPersistedIds"/>, which is what keeps the deletion
@@ -81,6 +89,14 @@ namespace Saesentsessis.Persistence.Layout
 		public async TaskType WriteAsync(string slot, SaveEnvelope envelope, NativeArray<byte> payload,
 			NativeArray<ShardBlobRange> ranges, CancellationToken cancellation = default)
 		{
+			ThrowIfSlotLooksLikeShardKey(slot);
+
+			// A slot this instance has never seen may already hold files, from an earlier session or
+			// another build. Reading its envelope once gives the sweep below something to diff
+			// against; otherwise those files would never be deleted by anything.
+			if (_membership.ContainsKey(slot) == false)
+				await LearnMembershipAsync(slot, cancellation);
+
 			// The envelope is the only thing this layout materialises; every shard file is a view
 			// into the arena the shards were serialized into.
 			var envelopeBuffer = new NativeListBufferWriter(
@@ -180,10 +196,17 @@ namespace Saesentsessis.Persistence.Layout
 
 		public async TaskType DeleteAsync(string slot, CancellationToken cancellation = default)
 		{
+			// A storage that can list removes every shard file of the slot, whatever the envelope says:
+			// files a previous envelope listed, and all of them when the envelope is unreadable.
+			var swept = await DeleteListedShardFilesAsync(slot, cancellation);
+
 			var envelopeRead = await _storage.TryReadAsync(slot, Allocator.Persistent, cancellation);
 
 			if (!envelopeRead.Found)
+			{
+				_membership.Remove(slot);
 				return;
+			}
 
 			var envelope = default(SaveEnvelope);
 			var envelopeReadable = true;
@@ -203,7 +226,7 @@ namespace Saesentsessis.Persistence.Layout
 				envelopeRead.Dispose();
 			}
 
-			if (envelopeReadable)
+			if (envelopeReadable && swept == false)
 				for (var i = 0; i < envelope.RecordCount; i++)
 					await _storage.DeleteAsync(BuildShardKey(slot, envelope.Records[i].Id), cancellation);
 
@@ -224,6 +247,67 @@ namespace Saesentsessis.Persistence.Layout
 		/// </remarks>
 		public ReadOnlySpan<SerializableGuid> GetPersistedIds(string slot)
 			=> _membership.GetValueOrDefault(slot);
+
+		/// <summary>
+		/// Records the membership of the envelope already stored for <paramref name="slot"/>, if
+		/// there is a readable one. A missing or unreadable envelope leaves the slot unknown.
+		/// </summary>
+		private async TaskType LearnMembershipAsync(string slot, CancellationToken cancellation)
+		{
+			var read = await _storage.TryReadAsync(slot, Allocator.Persistent, cancellation);
+
+			if (read.Found == false)
+				return;
+
+			try
+			{
+				RememberMembership(slot, DecodeEnvelope(read.Data));
+			}
+			catch (SaveCorruptedException)
+			{
+				// Nothing to diff against; DeleteAsync can still clear the slot through a listing.
+			}
+			finally
+			{
+				read.Dispose();
+			}
+		}
+
+		/// <summary>
+		/// Deletes every key of the form <c>slot/&lt;32 hex&gt;</c>. Returns false, having deleted
+		/// nothing, when the storage cannot list its keys.
+		/// </summary>
+		private async BoolTask DeleteListedShardFilesAsync(string slot, CancellationToken cancellation)
+		{
+			if ((_storage is IListableStorage listable) == false)
+				return false;
+
+			var keys = ListPool<StorageKeyInfo>.Get();
+
+			try
+			{
+				try
+				{
+					await listable.PopulateAsync(keys, cancellation);
+				}
+				catch (NotSupportedException)
+				{
+					// Listable in type only: a TransformStorage over an unlistable storage, or
+					// PlayerPrefs on a platform without a reader.
+					return false;
+				}
+
+				foreach (var info in keys)
+					if (IsShardKeyOf(info.Key, slot))
+						await _storage.DeleteAsync(info.Key, cancellation);
+
+				return true;
+			}
+			finally
+			{
+				ListPool<StorageKeyInfo>.Release(keys);
+			}
+		}
 
 		/// <summary>
 		/// Deletes shard files that the previous membership had and the committed one does not.
@@ -403,24 +487,59 @@ namespace Saesentsessis.Persistence.Layout
 
 		/// <inheritdoc />
 		/// <remarks>
-		/// Inverts <see cref="BuildShardKey"/>. A key with no <c>'/'</c> is the slot's envelope, so
-		/// the slot spans the whole key; a shard key contributes only the part before the first
-		/// separator. Both answers are slices of the caller's string, so grouping a listing costs no
-		/// allocation at all.
+		/// Inverts <see cref="BuildShardKey"/>. A key whose last segment is 32 hex characters is a
+		/// shard file, and its slot is everything before that last <c>'/'</c>; any other key is a
+		/// slot's envelope, so the slot is the whole key, <c>'/'</c> included. Both answers are
+		/// slices of the caller's string, so grouping a listing costs no allocation at all.
 		/// </remarks>
 		public bool TryGetSlot(ReadOnlySpan<char> storageKey, out ReadOnlySpan<char> slot)
 		{
-			var separator = storageKey.IndexOf('/');
-
 			// A leading separator leaves no slot name, and this layout never writes one.
-			if (separator == 0 || storageKey.IsEmpty)
+			if (storageKey.IsEmpty || storageKey[0] == '/')
 			{
 				slot = default;
 				return false;
 			}
 
-			slot = separator < 0 ? storageKey : storageKey[..separator];
+			var separator = storageKey.LastIndexOf('/');
+
+			slot = separator > 0 && IsGuidHex(storageKey[(separator + 1)..])
+				? storageKey[..separator]
+				: storageKey;
+
 			return true;
+		}
+
+		/// <summary>Whether <paramref name="key"/> is <c>slot/&lt;32 hex&gt;</c> for exactly this slot.</summary>
+		private static bool IsShardKeyOf(string key, string slot)
+			=> key.Length == slot.Length + 33
+				&& key[slot.Length] == '/'
+				&& key.AsSpan(0, slot.Length).SequenceEqual(slot.AsSpan())
+				&& IsGuidHex(key.AsSpan(slot.Length + 1));
+
+		/// <summary>32 hex digits, either case: the last segment of every shard key.</summary>
+		private static bool IsGuidHex(ReadOnlySpan<char> segment)
+		{
+			if (segment.Length != 32)
+				return false;
+
+			foreach (var c in segment)
+				if ((c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') == false)
+					return false;
+
+			return true;
+		}
+
+		// Never [Conditional]: caller input. Such a slot's envelope key is indistinguishable from
+		// another slot's shard file, so listing and deleting would mistake one for the other.
+		private static void ThrowIfSlotLooksLikeShardKey(string slot)
+		{
+			var separator = slot.LastIndexOf('/');
+
+			if (separator >= 0 && IsGuidHex(slot.AsSpan(separator + 1)))
+				throw new ArgumentException(
+					$"[MultiFileSaveLayout] Slot '{slot}' ends in a segment of 32 hex characters, which is what a " +
+					"shard file's key looks like. Rename the slot's last segment.", nameof(slot));
 		}
 
 		/// <summary>

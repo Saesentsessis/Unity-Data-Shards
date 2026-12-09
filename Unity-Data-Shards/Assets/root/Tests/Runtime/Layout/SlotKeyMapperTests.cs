@@ -52,17 +52,24 @@ namespace Saesentsessis.Persistence.Tests
 		}
 
 		[Test]
-		public void MultiFile_SplitsAtFirstSeparator()
+		public void MultiFile_SplitsOnlyAShardSuffix()
 		{
 			var mapper = new MultiFileSaveLayout(new MemoryStorage());
 
 			Assert.AreEqual("save1", Slot(mapper, "save1"));
 			Assert.AreEqual("save1", Slot(mapper, $"save1/{ShardHex}"));
+			Assert.AreEqual("save1", Slot(mapper, $"save1/{ShardHex.ToUpperInvariant()}"));
 
-			// Only the FIRST separator splits, so everything beyond it stays inside one slot. A slot
-			// name containing '/' is not representable under this layout — that character is what
-			// separates a slot from its shards.
-			Assert.AreEqual("dir", Slot(mapper, "dir/nested/deeper"));
+			// Only a last segment of 32 hex characters marks a shard file. Any other key is a slot's
+			// envelope, '/' and all: a slot named "saves/slot-1" used to be listed as "saves".
+			Assert.AreEqual("saves/slot-1", Slot(mapper, "saves/slot-1"));
+			Assert.AreEqual("saves/slot-1", Slot(mapper, $"saves/slot-1/{ShardHex}"));
+			Assert.AreEqual("dir/nested/deeper", Slot(mapper, "dir/nested/deeper"));
+
+			// Near misses are envelopes too: 31 or 33 characters, or a non-hex character.
+			Assert.AreEqual($"save1/{ShardHex[1..]}", Slot(mapper, $"save1/{ShardHex[1..]}"));
+			Assert.AreEqual($"save1/{ShardHex}0", Slot(mapper, $"save1/{ShardHex}0"));
+			Assert.AreEqual($"save1/{ShardHex[1..]}g", Slot(mapper, $"save1/{ShardHex[1..]}g"));
 		}
 
 		[Test]

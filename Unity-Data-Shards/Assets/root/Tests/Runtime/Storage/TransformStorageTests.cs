@@ -10,14 +10,19 @@ using Saesentsessis.Persistence.Layout;
 using Saesentsessis.Persistence.Serialization;
 using Saesentsessis.Persistence.Storage;
 using Saesentsessis.Persistence.Storage.Transforms;
+using Saesentsessis.Persistence.Threading;
 using Unity.Collections;
 using UnityEngine.TestTools;
 #if PERSISTENCE_HAS_UNITASK
 using TaskType = Cysharp.Threading.Tasks.UniTask;
+using BoolTask = Cysharp.Threading.Tasks.UniTask<bool>;
 using ByteArrayTask = Cysharp.Threading.Tasks.UniTask<byte[]>;
+using StorageReadTask = Cysharp.Threading.Tasks.UniTask<Saesentsessis.Persistence.Core.StorageReadResult>;
 #else
 using TaskType = System.Threading.Tasks.Task;
+using BoolTask = System.Threading.Tasks.Task<bool>;
 using ByteArrayTask = System.Threading.Tasks.Task<byte[]>;
+using StorageReadTask = System.Threading.Tasks.Task<Saesentsessis.Persistence.Core.StorageReadResult>;
 #endif
 
 namespace Saesentsessis.Persistence.Tests
@@ -114,6 +119,40 @@ namespace Saesentsessis.Persistence.Tests
 				src.CopyTo(dst.GetSpan(src.Length));
 				dst.Advance(src.Length);
 			}
+		}
+
+		/// <summary>
+		/// Holds every write open until <see cref="Release"/> and only then copies the bytes it was
+		/// handed, as <c>FileStorage</c> does when it writes from the buffer on a pool thread. A buffer
+		/// that something else reused while the write was in flight shows up as the wrong bytes.
+		/// </summary>
+		private sealed class DeferredCopyStorage : IStorage
+		{
+			public readonly MemoryStorage Inner = new();
+			public int WritesStarted;
+			public bool Disposed;
+
+			private readonly System.Threading.Tasks.TaskCompletionSource<bool> _release = new();
+
+			public void Release() => _release.TrySetResult(true);
+
+			public async TaskType WriteAsync(string key, NativeArray<byte> data, System.Threading.CancellationToken cancellation = default)
+			{
+				WritesStarted++;
+				await _release.Task;
+				await Inner.WriteAsync(key, data, cancellation);
+			}
+
+			public StorageReadTask TryReadAsync(string key, Allocator allocator, System.Threading.CancellationToken cancellation = default)
+				=> Inner.TryReadAsync(key, allocator, cancellation);
+
+			public BoolTask ExistsAsync(string key, System.Threading.CancellationToken cancellation = default)
+				=> Inner.ExistsAsync(key, cancellation);
+
+			public TaskType DeleteAsync(string key, System.Threading.CancellationToken cancellation = default)
+				=> Inner.DeleteAsync(key, cancellation);
+
+			public void Dispose() => Disposed = true;
 		}
 
 		#endregion
@@ -415,6 +454,96 @@ namespace Saesentsessis.Persistence.Tests
 				"Compressing before encrypting must still shrink a repetitive payload.");
 			CollectionAssert.AreEqual(payload, await ReadAsync(storage, Key));
 		});
+
+		#region Overlapping operations
+
+		[UnityTest, Timeout(10000)]
+		public IEnumerator OverlappingWrites_EachStoresItsOwnBytes(
+			[Values(1, 3)] int transforms, [Values(false, true)] bool secondIsLarger) => AsyncTest.Run(async () =>
+		{
+			var inner = new DeferredCopyStorage();
+			var chain = new IStorageTransform[transforms];
+
+			for (var i = 0; i < transforms; i++)
+				chain[i] = new TaggedPrefixTransform((byte)(0x10 + i));
+
+			using var storage = new TransformStorage(inner, chain);
+
+			// Different lengths both ways: a shared buffer would also have had to grow under the first write.
+			var first = Payload(secondIsLarger ? 500 : 9000, seed: 1);
+			var second = Payload(secondIsLarger ? 9000 : 500, seed: 2);
+
+			var a = WriteAsync(storage, "slot-a", first);
+			var b = WriteAsync(storage, "slot-b", second);
+			Assert.AreEqual(2, inner.WritesStarted, "Both writes must be in flight at once for this test to mean anything.");
+
+			inner.Release();
+			await a;
+			await b;
+
+			CollectionAssert.AreEqual(first, await ReadAsync(storage, "slot-a"), "The first write stored the second one's bytes.");
+			CollectionAssert.AreEqual(second, await ReadAsync(storage, "slot-b"));
+			Assert.AreEqual(2, storage.PooledBufferPairs, "The overlap needed a second pair, which stays pooled for reuse.");
+		});
+
+		[UnityTest]
+		public IEnumerator SequentialOperations_ReuseOneBufferPair() => AsyncTest.Run(async () =>
+		{
+			using var storage = new TransformStorage(new MemoryStorage(), new TaggedPrefixTransform(0x21), new TaggedPrefixTransform(0x22));
+
+			for (var i = 0; i < 5; i++)
+			{
+				var payload = Payload(1000 * (i + 1), seed: i);
+				await WriteAsync(storage, Key, payload);
+				CollectionAssert.AreEqual(payload, await ReadAsync(storage, Key));
+			}
+
+			Assert.AreEqual(1, storage.PooledBufferPairs, "Saves that never overlap must keep reusing a single pair.");
+		});
+
+		[UnityTest, Timeout(10000)]
+		public IEnumerator WriteFinishingAfterDispose_FreesItsPairWithoutThrowing() => AsyncTest.Run(async () =>
+		{
+			var inner = new DeferredCopyStorage();
+			var storage = new TransformStorage(inner, new TaggedPrefixTransform(0x31));
+
+			var write = WriteAsync(storage, Key, Payload(2000));
+			storage.Dispose();
+
+			inner.Release();
+			await write;
+
+			// Its pair went back to a released pool, so it was freed instead of kept: a leak would show as
+			// "Found N leak(s)" in the run log. And the storage takes no new work.
+			Assert.AreEqual(0, storage.PooledBufferPairs);
+			Assert.IsTrue(inner.Disposed);
+		});
+
+		[UnityTest, Timeout(10000)]
+		public IEnumerator SaveManager_SavesToTwoSlotsAtOnce_BothLoad() => AsyncTest.Run(async () =>
+		{
+			var inner = new DeferredCopyStorage();
+			var storage = new TransformStorage(inner, new XorTransform(0x5A), new TaggedPrefixTransform(0x41));
+			using var manager = new SaveManager(new UnityJsonSerializer(), new SingleFileSaveLayout(storage));
+
+			// An autosave and a manual save to another slot, both writing at the same time.
+			var a = manager.SaveAsync("slot-a", new List<IDataShard> { new TestShard(Guid.NewGuid(), 111, "first slot") });
+			var b = manager.SaveAsync("slot-b", new List<IDataShard> { new TestShard(Guid.NewGuid(), 222, new string('b', 4000)) });
+
+			for (var frame = 0; frame < 300 && inner.WritesStarted < 2; frame++)
+				await PersistenceTask.Yield();
+
+			Assert.AreEqual(2, inner.WritesStarted);
+
+			inner.Release();
+			await a;
+			await b;
+
+			Assert.AreEqual(111, ((TestShard)(await manager.LoadAsync("slot-a"))[0]).value);
+			Assert.AreEqual(222, ((TestShard)(await manager.LoadAsync("slot-b"))[0]).value);
+		});
+
+		#endregion
 
 		[UnityTest]
 		public IEnumerator SaveManager_SingleFile_OverTransformStorage_RoundTrips() => AsyncTest.Run(async () =>

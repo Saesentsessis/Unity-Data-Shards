@@ -241,7 +241,7 @@ Or manually add the scoped registry to your `Packages/manifest.json`:
 ```json
 {
   "dependencies": {
-    "com.saesentsessis.unity-data-shards": "0.7.0"
+    "com.saesentsessis.unity-data-shards": "0.7.1"
   },
   "scopedRegistries": [
     {
@@ -261,7 +261,7 @@ awaits workflow inside Unity context:
 ```json
 {
   "dependencies": {
-    "com.saesentsessis.unity-data-shards": "0.7.0",
+    "com.saesentsessis.unity-data-shards": "0.7.1",
     "com.cysharp.unitask": "2.0.0"
   },
   "scopedRegistries": [
@@ -280,7 +280,7 @@ awaits workflow inside Unity context:
 ### Method 2: Unity package installer
 
 1. Download the latest `.unitypackage` from [GitHub Releases page](https://github.com/Saesentsessis/Unity-Data-Shards/releases).
-   - _Direct Link:_ [Unity-Data-Shards-Installer.unitypackage](https://github.com/Saesentsessis/Unity-Data-Shards/releases/download/0.7.0/Unity-Data-Shards-Installer.unitypackage)
+   - _Direct Link:_ [Unity-Data-Shards-Installer.unitypackage](https://github.com/Saesentsessis/Unity-Data-Shards/releases/download/0.7.1/Unity-Data-Shards-Installer.unitypackage)
 2. Import the downloaded package into your Unity project.
 3. The installer will automatically configure OpenUPM in your `manifest.json` file and install the package dependencies.
 
@@ -296,7 +296,7 @@ awaits workflow inside Unity context:
 You can specify exact release version of this package like this:
 
 ```
-https://github.com/Saesentsessis/Unity-Data-Shards.git?path=Unity-Data-Shards/Assets/root#0.7.0
+https://github.com/Saesentsessis/Unity-Data-Shards.git?path=Unity-Data-Shards/Assets/root#0.7.1
 ```
 
 You can repeat all steps for the optional dependency repository:

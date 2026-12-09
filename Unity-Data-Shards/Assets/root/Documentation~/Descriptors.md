@@ -86,9 +86,11 @@ public class SaveSettings : ScriptableObject
 | Property    | Description                                                                                                                     |
 |-------------|---------------------------------------------------------------------------------------------------------------------------------|
 | Inner       | The storage the chain wraps; any storage descriptor, including another Transform Storage Descriptor. `Create()` throws when empty. |
-| Transforms  | Transform descriptors, applied top to bottom on write and bottom to top on read. Put compression above encryption: ciphertext doesn't compress. |
+| Transforms  | Transform descriptors, applied top to bottom on write and bottom to top on read. Put compression above encryption: ciphertext doesn't compress. An empty entry makes `Create()` throw before anything is built. |
 
-The built `TransformStorage` owns the inner storage and every transform, and disposes them with itself.
+The built `TransformStorage` owns the inner storage and every transform, and disposes them with itself. If building
+fails partway (a transform or the inner storage throws), the transforms already built are disposed before the
+exception reaches you.
 
 ### Cloud Save Storage Descriptor
 
@@ -100,7 +102,7 @@ The built `TransformStorage` owns the inner storage and every transform, and dis
 
 | Property  | Description                                                                         |
 |-----------|-------------------------------------------------------------------------------------|
-| Pattern   | Bytes XORed over the data, repeated. Must not be empty or all zero: `Create()` throws `ArgumentException` then. |
+| Pattern   | Bytes XORed over the data, repeated. Must not be empty or all zero: `Create()` throws `InvalidOperationException` then, saying to fill in the pattern. |
 
 XOR is obfuscation, not encryption: it stops a player editing a save in a text editor and nothing more.
 

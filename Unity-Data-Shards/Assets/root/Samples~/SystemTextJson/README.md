@@ -28,30 +28,33 @@ var manager = new SaveManager(serializer, new SingleFileSaveLayout(new FileStora
 ```
 
 Pass a configured `JsonSerializerOptions` to the constructor for custom naming policies,
-converters, etc. — the `SerializableGuid` converter is added automatically if you don't supply one.
+converters, etc. Your options **replace** the defaults entirely: nothing is added to them, so
+include the `SerializableGuid` converter and the private-field modifier below yourself.
 
 ## Shard field visibility
 
-Unlike `UnityJsonSerializer` (which serializes private `[SerializeField]` fields like `JsonUtility`),
-System.Text.Json serializes **public** members. This serializer enables `IncludeFields`, so public
-shard fields round-trip — but a **private `[SerializeField]` field** (e.g. a private `id` behind a
-get-only `Identifier`) will not deserialize with the defaults.
+With the default options this serializer follows Unity's rules, like `UnityJsonSerializer`: it
+enables `IncludeFields` for public fields and adds a resolver modifier that also serializes
+private `[SerializeField]` fields, so a private `id` behind a get-only `Identifier` round-trips.
 
-Two options:
-- Make serialized shard fields public, or expose a `{ get; set; }` property; or
-- Pass a `JsonSerializerOptions` with a `DefaultJsonTypeInfoResolver` modifier that adds the private
-  fields you need (System.Text.Json 8+):
+Options you pass yourself need the same two pieces, or private `[SerializeField]` state is
+silently dropped (System.Text.Json 8+):
 
 ```csharp
 var options = new JsonSerializerOptions
 {
     IncludeFields = true,
+    Converters = { new SerializableGuidJsonConverter() },
     TypeInfoResolver = new DefaultJsonTypeInfoResolver
     {
         Modifiers =
         {
             info =>
             {
+                // Converter-owned types and primitives have no property list.
+                if (info.Kind != JsonTypeInfoKind.Object)
+                    return;
+
                 foreach (var f in info.Type.GetFields(BindingFlags.NonPublic | BindingFlags.Instance))
                     if (f.IsDefined(typeof(UnityEngine.SerializeField), false))
                     {

@@ -31,11 +31,16 @@ namespace Saesentsessis.Persistence.Tests
 		public readonly Dictionary<string, byte[]> Data = new();
 		public readonly Dictionary<string, int> WriteCounts = new();
 
+		/// <summary>Reads per key, found or not, so "looked once" can be asserted.</summary>
+		public readonly Dictionary<string, int> ReadCounts = new();
+
 		/// <summary>Set by <see cref="Dispose"/>, so a decorator's cascade can be asserted.</summary>
 		public bool Disposed;
 
 		public StorageReadTask TryReadAsync(string key, Allocator allocator, CancellationToken cancellation = default)
 		{
+			ReadCounts[key] = ReadCounts.TryGetValue(key, out var reads) ? reads + 1 : 1;
+
 			if (!Data.TryGetValue(key, out var bytes))
 				return PersistenceTask.FromResult(StorageReadResult.NotFound);
 

@@ -70,12 +70,9 @@ The list is kept per layout instance, in memory. A layout that hasn't loaded or 
 on storage for it, so the first save of that slot writes every shard. Load the slot first and the first save is
 incremental.
 
-> [!NOTE]
-> **Files from before the layout saw the slot stay behind.** If a fresh layout saves a slot without loading it first
-> (a "new game" written over an existing slot, say), shard files of the old save that aren't in the new one are not
-> deleted. `DeleteAsync` doesn't remove them either: it deletes the files the current envelope lists, then the
-> envelope. Loads never read them, so they only cost space; with [Cloud Save](CloudSaveStorage.md) they also count
-> against the player's file cap. Delete a slot before writing a new game into it.
+That first save also reads the slot's previous envelope (a small read: 32 bytes plus about 20 per shard) before
+writing, so a "new game" written over an existing slot without loading it still deletes the old game's shard files
+afterwards. Only a previous envelope that can't be decoded leaves them; `DeleteAsync` removes those too (see below).
 
 > [!WARNING]
 > **One layout instance per save folder.** The list of files each layout remembers is only correct while nothing else
@@ -111,16 +108,15 @@ shard files compresses or encrypts N + 1 times.
 | `WriteAsync(slot, envelope, payload, ranges, ct)` | Writes one file per blob in `ranges`, then the envelope, then deletes the files of shards that left the slot.                                                           |
 | `ReadAsync(slot, allocator, ct)`                  | Reads the envelope and every shard file it lists, checks each hash and joins the shards into one payload. Throws `InvalidOperationException` when the slot has no save. |
 | `ExistsAsync(slot, ct)`                           | Whether the storage has the slot's envelope key.                                                                                                                        |
-| `DeleteAsync(slot, ct)`                           | Deletes every shard file the envelope lists, then the envelope. A corrupted envelope still gets deleted; the shard files it would have listed stay.                     |
+| `DeleteAsync(slot, ct)`                           | Deletes the slot's shard files, then the envelope. With a storage that can list its keys (every shipped one), it deletes every `slot/<32 hex>` key, so files a corrupted or missing envelope can't name go too; otherwise it deletes the files the envelope lists. |
 | `GetPersistedIds(slot)`                           | `IIncrementalSaveLayout`: the shard ids this instance knows to have a file, in envelope order. Empty for a slot it hasn't loaded or saved.                              |
-| `TryGetSlot(key, out slot)`                       | `ISlotKeyMapper`: the part of the key before the first `/`. A key without `/` is the slot's envelope. Used by [`SaveSlotBrowser`](SaveSlotBrowser.md).                  |
+| `TryGetSlot(key, out slot)`                       | `ISlotKeyMapper`: for a shard file (last segment is 32 hex characters), the part before that last `/`; for any other key, the whole key, which is the slot's envelope. Used by [`SaveSlotBrowser`](SaveSlotBrowser.md). |
 | `Dispose()`                                       | Forgets every slot's list and disposes the storage.                                                                                                                     |
 
 > [!NOTE]
-> **Keep `/` out of slot names when you list slots.** Saving and loading a slot named `"saves/slot-1"` works, but
-> `TryGetSlot` cuts a key at its first `/`, so [`SaveSlotBrowser`](SaveSlotBrowser.md) would report that slot as part
-> of a slot named `"saves"`. Put slots in different folders with separate storages instead (one `FileStorage` root
-> per folder).
+> **Slot names may contain `/`** (`"saves/slot-1"` saves, loads and lists under its full name), with one exception:
+> the last segment of a slot name may not be exactly 32 hex characters, because that is what a shard file's key
+> looks like. `WriteAsync` throws `ArgumentException` for such a name.
 
 ## Memory and cost
 
