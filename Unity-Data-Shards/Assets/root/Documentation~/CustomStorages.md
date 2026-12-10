@@ -11,7 +11,8 @@ A storage is a key-value store of bytes. The layout decides the keys and the byt
 never sees shards, envelopes or slots as such.
 
 - **Keys** are strings from the layout: the slot name with [`SingleFileSaveLayout`](SingleFileSaveLayout.md), and the
-  slot name plus `slot/<32 hex>` per shard with [`MultiFileSaveLayout`](MultiFileSaveLayout.md). If your medium doesn't
+  slot name plus `slot/<32 hex>-<8 hex>` per shard with [`MultiFileSaveLayout`](MultiFileSaveLayout.md) (the suffix is
+  the file's generation; saves from before 0.8.0 have none). If your medium doesn't
   allow `/`, map it to another character and back, as [`CloudSaveStorage`](CloudSaveStorage.md) does. Never change a
   key string in place: callers keep keys in dictionaries.
 - **Values** are `NativeArray<byte>`, so the bytes can go from the serializer's buffer to the medium without a copy.

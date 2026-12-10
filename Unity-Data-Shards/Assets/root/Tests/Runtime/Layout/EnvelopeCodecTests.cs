@@ -10,7 +10,7 @@ namespace Saesentsessis.Persistence.Tests
 {
 	public class CodecTests
 	{
-		// Field offsets inside the 32-byte v4 header. Hardcoded on purpose: these ARE the wire
+		// Field offsets inside the 32-byte header (unchanged from v4 to v5). Hardcoded on purpose: these ARE the wire
 		// format, so a test that derived them from the struct could never catch it shifting.
 		private const int VersionOffset = 8;
 		private const int MagicOffset = 12;
@@ -27,9 +27,9 @@ namespace Saesentsessis.Persistence.Tests
 				},
 				3, new[]
 				{
-					new ShardRecord { Id = new SerializableGuid(1, 2), TypeIndex = 0 },
-					new ShardRecord { Id = new SerializableGuid(3, 4), TypeIndex = 1 },
-					new ShardRecord { Id = new SerializableGuid(5, 6), TypeIndex = 0 }
+					new ShardRecord { Id = new SerializableGuid(1, 2), TypeIndex = 0, Generation = 0 },
+					new ShardRecord { Id = new SerializableGuid(3, 4), TypeIndex = 1, Generation = 7 },
+					new ShardRecord { Id = new SerializableGuid(5, 6), TypeIndex = 0, Generation = uint.MaxValue }
 				});
 		}
 
@@ -50,7 +50,7 @@ namespace Saesentsessis.Persistence.Tests
 		public void MaxEncodedSize_BoundsTheActualEncoding([Values(0, 1, 3, 47, 500)] int recordCount)
 		{
 			// Layouts size their assembly buffer with this, so it has to be an upper bound at every
-			// record count — the record block is 20 bytes each, which is what a flat allowance misses.
+			// record count — the record block is 24 bytes each, which is what a flat allowance misses.
 			var types = new[]
 			{
 				new SerializedType("Some.Namespace.TypeA", "Assembly.A", 1),
@@ -81,7 +81,7 @@ namespace Saesentsessis.Persistence.Tests
 			// The header and the record block are transferred as raw struct memory, so the runtime's
 			// layout IS the format. If Mono/IL2CPP ever disagreed with this, saves written by one
 			// would be unreadable by the other — so pin both sizes down explicitly.
-			Assert.AreEqual(20, UnsafeUtility.SizeOf<ShardRecord>(), "ShardRecord must stay 20 bytes on the wire.");
+			Assert.AreEqual(24, UnsafeUtility.SizeOf<ShardRecord>(), "ShardRecord must stay 24 bytes on the wire (format v5).");
 			Assert.AreEqual(32, UnsafeUtility.SizeOf<SaveEnvelopeHeader>(), "The envelope header must stay 32 bytes.");
 		}
 
@@ -119,6 +119,88 @@ namespace Saesentsessis.Persistence.Tests
 			{
 				Assert.AreEqual(envelope.Records[i].Id, decoded.Records[i].Id);
 				Assert.AreEqual(envelope.Records[i].TypeIndex, decoded.Records[i].TypeIndex);
+				Assert.AreEqual(envelope.Records[i].Generation, decoded.Records[i].Generation);
+			}
+		}
+
+		[Test]
+		public void Codec_V4Envelope_ReadsWithGenerationZero()
+		{
+			var envelope = BuildEnvelope();
+			var bytes = ToV4(Encode(envelope), envelope);
+
+			var decoded = EnvelopeCodec.Read(bytes, out var consumed);
+
+			Assert.AreEqual(bytes.Length, consumed, "A v4 record block is 20 bytes per record.");
+			Assert.AreEqual(4, decoded.FormatVersion);
+			Assert.AreEqual(envelope.RecordCount, decoded.RecordCount);
+
+			for (var i = 0; i < envelope.RecordCount; i++)
+			{
+				Assert.AreEqual(envelope.Records[i].Id, decoded.Records[i].Id);
+				Assert.AreEqual(envelope.Records[i].TypeIndex, decoded.Records[i].TypeIndex);
+				Assert.AreEqual(0u, decoded.Records[i].Generation, "v4 has no generation: its files are generation 0.");
+			}
+		}
+
+		[Test]
+		public void Codec_DecodedV4Envelope_IsWrittenBackAsV5()
+		{
+			var envelope = BuildEnvelope();
+			var decoded = EnvelopeCodec.Read(ToV4(Encode(envelope), envelope), out _);
+
+			var rewritten = Encode(decoded);
+
+			Assert.AreEqual(SaveEnvelope.CurrentFormatVersion, BinaryPrimitives.ReadInt32LittleEndian(rewritten.AsSpan(VersionOffset)),
+				"A v4 header over 24-byte records would be unreadable.");
+
+			var again = EnvelopeCodec.Read(rewritten, out var consumed);
+			Assert.AreEqual(rewritten.Length, consumed);
+			Assert.AreEqual(envelope.Records[1].Id, again.Records[1].Id);
+		}
+
+		[Test]
+		public void Codec_V4HeaderOverV5Records_IsRejectedAsCorrupted()
+		{
+			var bytes = Encode(BuildEnvelope());
+			BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(VersionOffset), 4);
+
+			// The 20-byte stride walks the 24-byte records out of step: a type index lands on id or
+			// generation bytes, or the record block ends short of the buffer, which the layouts reject
+			// as trailing bytes.
+			var decoded = TryRead(bytes, out var consumed, out var reason);
+			Assert.IsTrue(decoded == false || consumed != bytes.Length || reason != null,
+				"A version that doesn't match its record stride must never decode silently and completely.");
+		}
+
+		/// <summary>The same envelope in format v4: version 4 and each record's generation dropped.</summary>
+		private static byte[] ToV4(byte[] v5, in SaveEnvelope envelope)
+		{
+			var recordsStart = v5.Length - envelope.RecordCount * 24;
+			var v4 = new byte[recordsStart + envelope.RecordCount * 20];
+
+			Array.Copy(v5, v4, recordsStart);
+			BinaryPrimitives.WriteInt32LittleEndian(v4.AsSpan(VersionOffset), 4);
+
+			for (var i = 0; i < envelope.RecordCount; i++)
+				Array.Copy(v5, recordsStart + i * 24, v4, recordsStart + i * 20, 20);
+
+			return v4;
+		}
+
+		private static bool TryRead(byte[] bytes, out int consumed, out SaveCorruptedExceptionReason? reason)
+		{
+			try
+			{
+				EnvelopeCodec.Read(bytes, out consumed);
+				reason = null;
+				return true;
+			}
+			catch (SaveCorruptedException exception)
+			{
+				consumed = 0;
+				reason = exception.Reason;
+				return false;
 			}
 		}
 
@@ -177,13 +259,13 @@ namespace Saesentsessis.Persistence.Tests
 		}
 
 		[Test]
-		public void Codec_WrongVersion_RejectedAsUnsupportedVersion()
+		public void Codec_VersionOutsideTheReadableRange_RejectedAsUnsupportedVersion([Values(3, 6, 255)] int version)
 		{
 			var bytes = Encode(BuildEnvelope());
-			bytes[VersionOffset] = 0xFF;
+			BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(VersionOffset), version);
 
 			Assert.AreEqual(SaveCorruptedExceptionReason.UnsupportedVersion, ReasonOf(bytes),
-				"A v3 (or any non-v4) envelope must be refused explicitly — there is no compatibility path.");
+				"v3 (no compatibility path) and anything newer than this build must be refused explicitly.");
 		}
 
 		[Test]

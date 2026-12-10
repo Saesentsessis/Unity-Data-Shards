@@ -98,7 +98,7 @@ Two capabilities work together, and both are optional interfaces:
 | `SaveSlotBrowser`  | Combines the two: a `SaveSlotInfo` per slot, a `SaveSlotHeader` on request.               |
 
 - With [`SingleFileSaveLayout`](SingleFileSaveLayout.md) each key is a slot.
-- With [`MultiFileSaveLayout`](MultiFileSaveLayout.md) a slot's shard keys (`slot/<guid hex>`) are folded into the
+- With [`MultiFileSaveLayout`](MultiFileSaveLayout.md) a slot's shard keys (`slot/<guid hex>-<generation>`) are folded into the
   slot's entry, so `KeyCount` and `TotalBytes` cover the whole slot. Shard files left behind without their envelope
   key still show up as a slot; its header reads `Missing`.
 - Keys the layout doesn't recognize are skipped.

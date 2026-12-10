@@ -9,16 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING (save format): envelope format v5.** Each shard record carries a 4-byte generation (records are 24 bytes, were 20). Saves in format v4 (0.4.0 to 0.7.1) still load, with every generation 0. Saves written by 0.8.0 can't be read by earlier releases, which refuse them as `UnsupportedVersion`: roll a game back across this version and its newer saves won't load.
+- **`MultiFileSaveLayout` saves are all-or-nothing.** A rewritten shard goes to a new key, `slot/<id>-<8 hex generation>`, instead of overwriting its file, and the envelope (written last, the commit point) names the generation of every shard. A crash at any point now loads the previous save or the new one. The files a commit replaced are deleted after it, and the first save of each slot per layout sweeps stray shard files through a listing (every shipped storage can list). Costs: one delete per rewritten shard, one listing per slot and layout, and until the deletes run, two files for each rewritten shard (with Cloud Save that is up to 2N + 1 files for a save of N changed shards). Keys without a suffix are generation 0, so older saves load as they are. A slot name whose last segment looks like a shard key with a generation (32 hex, `-`, 8 hex) is refused.
 - **`NewtonsoftJsonSerializer` constructed without settings uses `ObjectCreationHandling.Replace` and `DateParseHandling.None`.** With Newtonsoft's default, a list a shard already held (filled by a field initializer or its constructor) got the loaded items appended, so it grew on every load. A string that looks like a date now stays a string in `object` or `JToken` members. Settings you pass are used as given; start them from the new `NewtonsoftJsonSerializer.CreateDefaultSettings()` to get the same behaviour.
 - **Migration chains are checked when they are complete:** `MigrationRegistryBuilder.Build()` and the `SaveManager` constructor run the new `MigrationRegistry.Validate()`, which throws one `InvalidOperationException` listing every gap, overshoot, cycle and non-shard target type, instead of each surfacing on the first load of an affected save. A same-type step that starts at or above its type's current `[ShardSchema]` version can never run, and is removed with a warning.
 - **`SingleFileSaveLayout` loads without copying the payload.** The file is read in the caller's allocator and the payload is a view into it; until now it was copied into a second buffer, so a load briefly held twice the save.
 - A negative `[ShardSchema]` version throws `InvalidOperationException` naming the type, the first time the type is saved or loaded.
+- The README and the Cloud Save and multi-file pages recommend `SingleFileSaveLayout` with Cloud Save up front: multi-file spends one of the player's 200 files per shard and one request per changed shard.
 
 ### Added
 
 - `NewtonsoftJsonSerializer.CreateDefaultSettings()`, `MigrationRegistry.Validate()`.
+- `ShardRecord.Generation`, `SaveEnvelope.OldestReadableFormatVersion`.
 - `SaveLayoutResult(envelope, buffer, payloadOffset, payloadLength, ranges)`: a result whose payload is a view into a buffer it owns and releases. A range outside the buffer throws `ArgumentOutOfRangeException` in players too, not only where Collections checks are on.
 - **Saves from every release since 0.6.0 are tested to load.** The test suite carries saves written by 0.6.0, 0.7.0 and 0.7.1 in eight configurations (single-file and multi-file; XOR, Deflate and AES, alone and chained; `UnityJsonSerializer` and Newtonsoft), including a shard migrated on load, and checks that the current version loads them, reads their headers, and saves them again. Each release adds its own.
+
+### Fixed
+
+- **A crash during a `MultiFileSaveLayout` save could load a mix of two saves.** Shard files were overwritten in place before the envelope, so a crash in between left the previous envelope over some new and some old shard files; each file's own checksum still matched, so the mix loaded without an error. Fixed by the copy-on-write keys above.
+- **A shard dropped from a multi-file slot could leave its file behind for good** when the game stopped between the envelope commit and the file's deletion: the next session learned the slot from the new envelope, which no longer named the file. The listing sweep removes it.
+- **`FileStorage` could read an older save after a newer one was written.** Reads went through `AsyncReadManager`'s path-based `Read`, which keeps the file open in a cache keyed by path. Once a slot had been read, the next save replaced the file, and a later read of that slot still went to the old file: a longer new save failed with `IOException (Truncated)`, a shorter one came back as the start of the old save, which the checksum then rejected as corrupted. Loading, saving and loading again in one session was enough. Each read now opens its own handle (`AsyncReadManager.OpenFileAsync`) and closes it when done.
+- **A crash during a `MultiFileSaveLayout` delete could leave a slot that failed to load.** Shard files were deleted before the envelope, so a crash in between left an envelope naming missing files (`SaveCorruptedException`). The envelope, the slot's commit point, now goes first; shard files a crash leaves behind are removed by the next delete or the next save's sweep.
 
 
 ## [0.7.1] - 2026-12-09

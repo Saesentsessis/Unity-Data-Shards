@@ -3,8 +3,15 @@
 Class: `MultiFileSaveLayout` (namespace `Saesentsessis.Persistence.Layout`), created with `new MultiFileSaveLayout(storage)`
 or from a `MultiFileSaveLayoutDescriptor`
 
-An incremental save layout: one key for the slot's envelope plus one key per shard. A save rewrites only the shards
-that changed, then the envelope.
+An incremental save layout: one key for the slot's envelope plus one key per shard. A save writes only the shards
+that changed, then the envelope, and lands whole or not at all: a crash at any point leaves the previous save or the
+new one, never a mix.
+
+> [!IMPORTANT]
+> **With Unity Cloud Save, use [`SingleFileSaveLayout`](SingleFileSaveLayout.md), not this layout.** Cloud Save caps a
+> player at 200 files across all their slots, and this layout spends one per shard plus one per slot; every shard file
+> is also its own network request. This layout is meant for local storage such as [`FileStorage`](FileStorage.md).
+> Details: [Cloud storage and file caps](#cloud-storage-and-file-caps).
 
 ## Overview
 
@@ -12,14 +19,16 @@ With [`FileStorage`](FileStorage.md) and the slot `"slot-1"`, a save of three sh
 
 ```text
 <root>/slot-1.save                                     the envelope
-<root>/slot-1/3f2a...9c01.save                         one file per shard,
-<root>/slot-1/8b7e...04d2.save                         named by the shard's id
-<root>/slot-1/c4d0...77ae.save
+<root>/slot-1/3f2a...9c01-00000004.save                one file per shard, named by the
+<root>/slot-1/8b7e...04d2-00000001.save                shard's id and the file's generation
+<root>/slot-1/c4d0...77ae-00000002.save
 ```
 
-A shard's key is `slot/<id>`, where `<id>` is 32 lowercase hex characters: the id's 16 bytes in memory order, which
-is not the order `Guid.ToString("N")` prints. Each shard file is `[xxHash3-64:8][the shard's bytes]`; the envelope file
-holds the envelope alone.
+A shard's key is `slot/<id>-<generation>`: `<id>` is 32 lowercase hex characters (the id's 16 bytes in memory order,
+which is not the order `Guid.ToString("N")` prints) and `<generation>` is 8 lowercase hex characters, counting the
+times the shard was rewritten. Generation 0 has no suffix (`slot/<id>`): that is how saves from 0.7.1 and earlier
+(envelope format v4) name their files, and they load as they are. Each shard file is
+`[xxHash3-64:8][the shard's bytes]`; the envelope file holds the envelope alone.
 
 ```csharp
 using Saesentsessis.Persistence;
@@ -40,26 +49,34 @@ await manager.SaveAsync("slot-1", loaded);   // rewrites the player's file and t
 - **Only what changed is written.** `RequiresFullSnapshot` is `false`, so [`SaveManager`](SaveManager.md) serializes a
   shard only when it is dirty, or when the layout doesn't hold its file yet (see [IDataShard](IDataShard.md#dirty-tracking-and-incremental-saves)).
   Shards without dirty tracking report `IsDirty == true` and are written every time.
-- **The envelope is written last.** Shard files go first, the envelope after them. The envelope is the commit point:
-  until it is written, a load still reads the previous envelope.
+- **A shard file is never overwritten.** A rewritten shard goes to its next generation's key, and the envelope, written
+  last, names the generation of every shard it commits. The envelope is the commit point: until it is written, a load
+  reads the previous envelope over the previous, untouched files.
 - **Each file is checked on its own.** A shard file whose hash doesn't match, or that is missing, fails the load with
   `SaveCorruptedException` (`ChecksumMismatch`, `MissingFile`). The envelope has its own checksum.
 - **It owns the storage.** Disposing the layout disposes the storage it was given; disposing the `SaveManager`
   disposes the layout.
 
-> [!WARNING]
-> **A crash mid-save can mix two saves.** Each file is written atomically by the storage, but the slot as a whole is
-> not. If the game dies after some shard files were written and before the envelope, the next load reads the old
-> envelope over a mix of old and new shard files. Shards are independent by design, so each one still loads, but two
-> shards that must agree with each other (an inventory and the gold spent on it) can disagree. Keep data that must
-> stay consistent in one shard, or use [Single File](SingleFileSaveLayout.md).
+### A save is all-or-nothing
 
-### Removed shards and the orphan sweep
+Every storage write is atomic on its own (for `FileStorage`, through its `.tmp` / `.bak` steps), and nothing the
+previous envelope names is touched before the new envelope is written. So a crash at any point of a save loads either
+the previous save or the new one, whole; the package's tests crash the storage after every single operation of a save
+to check exactly that. Before 0.8.0 shard files were overwritten in place, and a crash between them and the envelope loaded the
+old envelope over a mix of old and new shards.
 
-When you remove a shard from the store and save, its file is no longer needed. The layout remembers, per slot, the
-list of shards it last saw on storage (from a load or a save) and deletes the files that dropped out of it. It
-deletes them **after** the envelope is written: a crash in between leaves an unused file behind, which costs disk
-space and nothing else; the other order could leave a committed envelope pointing at a deleted file.
+### Replaced files, removed shards and the sweep
+
+After the envelope is written, the layout deletes the files the commit replaced: the previous generation of each
+shard it rewrote, and the files of shards you removed from the store. It remembers, per slot, which shards it last
+saw on storage (from a load or a save) and at which generation, so it knows those files without reading the
+previous envelope again. Deleting them **after** the commit is what keeps the guarantee: a crash in between leaves
+unused files behind, never a committed envelope pointing at a deleted file.
+
+Those unused files, and the new files of a save that crashed before its commit, are removed by a sweep: the first save
+of each slot after the layout was created lists the storage's keys and deletes every shard file of that slot the new
+envelope doesn't name. Every shipped storage can list. Over a storage that can't, such files stay until the slot is
+deleted; they cost space and nothing else, since a load only reads the files its envelope names.
 
 The same list tells `SaveManager` which shards already have a file. That is what makes a removed shard that you add
 back unchanged get written again, and what makes "load slot A, save as slot B" write every shard into B.
@@ -70,7 +87,7 @@ The list is kept per layout instance, in memory. A layout that hasn't loaded or 
 on storage for it, so the first save of that slot writes every shard. Load the slot first and the first save is
 incremental.
 
-That first save also reads the slot's previous envelope (a small read: 32 bytes plus about 20 per shard) before
+That first save also reads the slot's previous envelope (a small read: 32 bytes plus about 24 per shard) before
 writing, so a "new game" written over an existing slot without loading it still deletes the old game's shard files
 afterwards. Only a previous envelope that can't be decoded leaves them; `DeleteAsync` removes those too (see below).
 
@@ -83,8 +100,11 @@ afterwards. Only a previous envelope that can't be decoded leaves them; `DeleteA
 ### Cloud storage and file caps
 
 Each slot costs one key per shard plus one for the envelope. Cloud Save caps a player at **200 files** across all
-their slots, and this package is comfortable with more shards than that. Pair `MultiFileSaveLayout` with
-`FileStorage` locally and use [Single File](SingleFileSaveLayout.md) in the cloud. See
+their slots, and this package is comfortable with more shards than that: three slots of 70 shards are already over.
+Each shard file is also its own request, so a save of N changed shards is N + 1 uploads where single-file makes one,
+plus N deletes of the replaced files after the commit, and a save briefly holds two files for each shard it rewrites
+(up to 2N + 1 files for the slot until the deletes are done). **Use [`SingleFileSaveLayout`](SingleFileSaveLayout.md)
+with Cloud Save**, and keep `MultiFileSaveLayout` for `FileStorage` and other local storage. See
 [CloudSaveStorage](CloudSaveStorage.md).
 
 A [`TransformStorage`](TransformStorage.md) under this layout runs its transforms once per key: a save that writes N
@@ -105,18 +125,18 @@ shard files compresses or encrypts N + 1 times.
 |---------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `RequiresFullSnapshot`                            | Always `false`: only dirty shards and shards without a file are serialized.                                                                                             |
 | `BlobReservation`                                 | 8: the bytes reserved in front of every shard for its file's hash.                                                                                                      |
-| `WriteAsync(slot, envelope, payload, ranges, ct)` | Writes one file per blob in `ranges`, then the envelope, then deletes the files of shards that left the slot.                                                           |
+| `WriteAsync(slot, envelope, payload, ranges, ct)` | Writes one file per blob in `ranges` under the shard's next generation, then the envelope (filling in each record's `Generation`), then deletes the replaced generations and the files of shards that left the slot. The first save of a slot per layout also sweeps stray files through a listing. |
 | `ReadAsync(slot, allocator, ct)`                  | Reads the envelope and every shard file it lists, checks each hash and joins the shards into one payload. Throws `InvalidOperationException` when the slot has no save. |
 | `ExistsAsync(slot, ct)`                           | Whether the storage has the slot's envelope key.                                                                                                                        |
-| `DeleteAsync(slot, ct)`                           | Deletes the slot's shard files, then the envelope. With a storage that can list its keys (every shipped one), it deletes every `slot/<32 hex>` key, so files a corrupted or missing envelope can't name go too; otherwise it deletes the files the envelope lists. |
+| `DeleteAsync(slot, ct)`                           | Deletes the envelope first, then the slot's shard files. With a storage that can list its keys (every shipped one), it deletes every shard key of the slot, of any generation, so files a corrupted or missing envelope can't name go too; otherwise it deletes the files the envelope lists. |
 | `GetPersistedIds(slot)`                           | `IIncrementalSaveLayout`: the shard ids this instance knows to have a file, in envelope order. Empty for a slot it hasn't loaded or saved.                              |
-| `TryGetSlot(key, out slot)`                       | `ISlotKeyMapper`: for a shard file (last segment is 32 hex characters), the part before that last `/`; for any other key, the whole key, which is the slot's envelope. Used by [`SaveSlotBrowser`](SaveSlotBrowser.md). |
+| `TryGetSlot(key, out slot)`                       | `ISlotKeyMapper`: for a shard file (last segment is 32 hex characters, optionally `-` and 8 more), the part before that last `/`; for any other key, the whole key, which is the slot's envelope. Used by [`SaveSlotBrowser`](SaveSlotBrowser.md). |
 | `Dispose()`                                       | Forgets every slot's list and disposes the storage.                                                                                                                     |
 
 > [!NOTE]
 > **Slot names may contain `/`** (`"saves/slot-1"` saves, loads and lists under its full name), with one exception:
-> the last segment of a slot name may not be exactly 32 hex characters, because that is what a shard file's key
-> looks like. `WriteAsync` throws `ArgumentException` for such a name.
+> the last segment of a slot name may not look like a shard file's (32 hex characters, optionally followed by `-` and
+> 8 more). `WriteAsync` throws `ArgumentException` for such a name.
 
 ## Memory and cost
 
@@ -130,9 +150,10 @@ the first small save after a full write still allocates the full size once.)
 **Loading** reads every shard file listed in the envelope and copies each into one joined payload, so a load briefly
 holds about twice the slot. A slot over 2 GB in total can't be loaded (`SaveCorruptedException`, `FileIsTooLarge`).
 
-Per shard, storage carries 28 bytes on top of the shard's own bytes (a 20-byte record in the envelope, an 8-byte hash
+Per shard, storage carries 32 bytes on top of the shard's own bytes (a 24-byte record in the envelope, an 8-byte hash
 in the file), plus whatever a file costs on the medium. Every key is also one round trip to the storage: many small
-shards cost more I/O calls than one file, which matters most for cloud storage.
+shards cost more I/O calls than one file, which matters most for cloud storage. Copy-on-write adds one delete per
+rewritten shard after the commit, and one listing per slot the first time a layout saves it.
 
 With `PlayerPrefsStorage`, multi-file keeps the peak lower than single-file: PlayerPrefs stores strings, and
 single-file builds one string the size of the whole save while multi-file builds one small string per shard. See

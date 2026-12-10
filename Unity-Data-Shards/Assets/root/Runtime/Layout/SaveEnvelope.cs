@@ -74,7 +74,11 @@ namespace Saesentsessis.Persistence.Layout
 	[StructLayout(LayoutKind.Sequential)]
 	public struct SaveEnvelope
 	{
-		public const int CurrentFormatVersion = 4;
+		/// <summary>The version every save is written in: 5 adds a generation to each record.</summary>
+		public const int CurrentFormatVersion = 5;
+
+		/// <summary>The oldest version still read: 4, whose records have no generation (read as 0).</summary>
+		public const int OldestReadableFormatVersion = 4;
 
 		#region Static Methods
 

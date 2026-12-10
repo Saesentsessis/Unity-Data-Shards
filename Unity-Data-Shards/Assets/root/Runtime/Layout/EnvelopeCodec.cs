@@ -11,13 +11,17 @@ using Unity.Mathematics;
 namespace Saesentsessis.Persistence.Layout
 {
 	/// <summary>
-	/// Fixed binary codec for <see cref="SaveEnvelope"/>, format v4:
+	/// Fixed binary codec for <see cref="SaveEnvelope"/>, format v5 (v4 is still read):
 	/// <code>
 	/// [Checksum:8] | hashed region: [FormatVersion:4][Magic:4][TimestampUtc:8][TypeCount:4][RecordCount:4]
 	///   per type:   [nameLen:4][utf8 name][asmLen:4][utf8 asm][schemaVersion:4]
-	///   per record: [guid:16][typeIndex:4]        (one memcpy for the whole block)
+	///   per record: [guid:16][typeIndex:4][generation:4]   (v5; one memcpy for the whole block)
+	///               [guid:16][typeIndex:4]                 (v4; generation reads as 0)
 	///   (single-file layouts append [ranges][payload] here)
 	/// </code>
+	/// Every write is v5. A release that only reads v4 refuses a v5 save as
+	/// <see cref="SaveCorruptedExceptionReason.UnsupportedVersion"/>, which is the honest answer for a
+	/// save made by a newer version.
 	/// The checksum (xxHash3-64) covers everything from <see cref="HashedRegionOffset"/> to the end
 	/// of the buffer the layout hands in — single-file layouts append ranges and payload after the
 	/// envelope, so those are hashed too. Only the checksum field itself sits outside the hash: the
@@ -49,6 +53,9 @@ namespace Saesentsessis.Persistence.Layout
 
 		// Smallest possible encoded type entry: two empty strings plus a schema version.
 		private const int MinTypeEntryBytes = 4 + 4 + 4;
+
+		// A format v4 record: [guid:16][typeIndex:4], no generation.
+		private const int V4RecordSize = 16 + 4;
 
 		private static readonly UTF8Encoding Utf8 = new(encoderShouldEmitUTF8Identifier: false);
 
@@ -135,7 +142,10 @@ namespace Saesentsessis.Persistence.Layout
 			var headerSize = UnsafeUtility.SizeOf<SaveEnvelopeHeader>();
 			var headerSpan = writer.GetSpan(headerSize)[..headerSize];
 
+			// Always the current version: an envelope decoded from an older save keeps that save's
+			// version in its header, and writing it back as is would label v5 records as v4.
 			var header = envelope.Header;
+			header.FormatVersion = SaveEnvelope.CurrentFormatVersion;
 			MemoryMarshal.Write(headerSpan, ref header);
 
 			writer.Advance(headerSize);
@@ -179,9 +189,11 @@ namespace Saesentsessis.Persistence.Layout
 					$"Envelope magic {header.Magic:x8} does not match {SaveEnvelopeHeader.ExpectedMagic:x8} — this data was not written by Unity Data Shards.",
 					SaveCorruptedExceptionReason.InvalidMagic);
 
-			if (header.FormatVersion != SaveEnvelope.CurrentFormatVersion)
+			if (header.FormatVersion < SaveEnvelope.OldestReadableFormatVersion
+				|| header.FormatVersion > SaveEnvelope.CurrentFormatVersion)
 				throw new SaveCorruptedException(
-					$"Unsupported envelope version {header.FormatVersion}, expected {SaveEnvelope.CurrentFormatVersion}.",
+					$"Unsupported envelope version {header.FormatVersion}: this version reads " +
+					$"{SaveEnvelope.OldestReadableFormatVersion} to {SaveEnvelope.CurrentFormatVersion}.",
 					SaveCorruptedExceptionReason.UnsupportedVersion);
 
 			if ((uint)header.TypeCount > MaxCount)
@@ -192,7 +204,8 @@ namespace Saesentsessis.Persistence.Layout
 				throw new SaveCorruptedException($"Envelope record count {header.RecordCount} is out of range.",
 					SaveCorruptedExceptionReason.RecordCountOverflow);
 
-			var recordSize = UnsafeUtility.SizeOf<ShardRecord>();
+			var isV4 = header.FormatVersion == 4;
+			var recordSize = isV4 ? V4RecordSize : UnsafeUtility.SizeOf<ShardRecord>();
 
 			// Both counts sit in the fixed header, so the smallest body they could possibly describe
 			// is known before a single byte of it is parsed. Checking that here means a hostile count
@@ -227,7 +240,17 @@ namespace Saesentsessis.Persistence.Layout
 			for (var i = 0; i < header.RecordCount; i++)
 			{
 				ref var record = ref records[i];
-				record = MemoryMarshal.Read<ShardRecord>(data.Slice(offset, recordSize));
+
+				if (isV4)
+				{
+					record.Id = MemoryMarshal.Read<SerializableGuid>(data.Slice(offset, 16));
+					record.TypeIndex = BinaryPrimitives.ReadInt32LittleEndian(data.Slice(offset + 16, 4));
+					record.Generation = 0;
+				}
+				else
+				{
+					record = MemoryMarshal.Read<ShardRecord>(data.Slice(offset, recordSize));
+				}
 
 				// Every type index must point inside the type table.
 				if (math.asuint(record.TypeIndex) >= header.TypeCount)

@@ -43,6 +43,11 @@ files by region, a slot split across two backends. To compress or encrypt, use a
 include any space you reserved. The blobs are in the order of the shard list given to `SaveAsync`, which is also the
 order of the envelope's records; in a full snapshot, `ranges[i]` belongs to `envelope.Records[i]`.
 
+**Record generations.** Each envelope record has a `Generation` (format v5, 0.8.0), stored with the envelope and read
+back with it. `SaveManager` leaves it at 0, and [`MultiFileSaveLayout`](MultiFileSaveLayout.md) uses it to name which
+file holds each shard so that a save never overwrites one. The records are read-only outside the package, so a custom
+layout can read a generation but not set one yet; ignore it unless you are reading saves written by multi-file.
+
 **Buffers are borrowed.** `payload` and `ranges` stay valid until the task you return completes. Don't keep them, and
 don't dispose them. `IStorage.WriteAsync` has the same rule, so you can hand it a slice of `payload`
 (`payload.GetSubArray(...)`) and await it without copying.
@@ -139,7 +144,8 @@ development builds.
   slot means the key is one of the slot's other files.
 
 Single-file maps every key to itself. Multi-file returns the part before the last `/` when the last segment is
-32 hex characters (a shard file), and the whole key otherwise.
+32 hex characters, optionally followed by `-` and 8 more (a shard file and its generation), and the whole key
+otherwise.
 
 ### Managed layouts
 

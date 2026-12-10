@@ -46,7 +46,8 @@ await manager.SaveAsync("slot-1", store);
 `SingleFileSaveLayout` rewrites every byte of the slot on every save. That is fine for the usual save (tens of shards,
 a few hundred KB) and for autosaves of that size. Consider [`MultiFileSaveLayout`](MultiFileSaveLayout.md) when a slot
 is large and only a few shards change between saves, for example a big world where each save touches one region.
-The trade is weaker atomicity: a crash mid-save can leave a multi-file slot with shards from two different saves.
+Both layouts land a save whole or not at all. The trade is more files and more storage calls per save, one listing
+the first time a layout saves a slot, and (in the cloud) Cloud Save's 200-file limit.
 
 ## Properties
 
@@ -86,9 +87,9 @@ way `SaveManager` lays it out (header space reserved, blob offsets counted from 
 
 All integers are little-endian. Range offsets count from the start of the payload. The envelope is described in the
 [Technical Deep Dive](TechnicalDeepDive.md): a fixed 32-byte header, one entry per shard type (full name, assembly
-name, schema version) and a 20-byte record per shard.
+name, schema version) and a 24-byte record per shard (format v5; this layout leaves each record's generation at 0).
 
-Per shard, the file carries 44 bytes on top of the shard's own bytes: the 20-byte record and the 24-byte range. Per
+Per shard, the file carries 48 bytes on top of the shard's own bytes: the 24-byte record and the 24-byte range. Per
 type, it carries the type's names and 12 bytes.
 
 The envelope sits at offset 0, as in every layout, so [`SaveSlotBrowser`](SaveSlotBrowser.md) and the

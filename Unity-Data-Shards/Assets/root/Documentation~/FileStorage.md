@@ -44,7 +44,8 @@ using var manager = new SaveManager(new UnityJsonSerializer(), new SingleFileSav
 ### Keys
 
 - **`/` nests on every platform.** The key `saves/slot-1` is the file `<root>/saves/slot-1.save`. Missing folders are
-  created on the first write. [Multi File](MultiFileSaveLayout.md) relies on this: its shard keys are `slot/<id>`.
+  created on the first write. [Multi File](MultiFileSaveLayout.md) relies on this: its shard keys are
+  `slot/<id>-<generation>`.
 - **A backslash is refused on every platform** (since 0.7.0), in keys and in the extension, with
   `InvalidPathException`. It is a folder separator on Windows only, so one key would name a nested file on a PC and a
   flat file on a phone; on Android a file named with one is written but can't be read back. Use `/`.

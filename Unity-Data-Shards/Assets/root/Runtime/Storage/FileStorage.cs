@@ -40,6 +40,7 @@ namespace Saesentsessis.Persistence.Storage
 
 		private readonly string _rootDirectory;
 		private readonly string _fileExtension;
+		private readonly IFileOperations _files;
 
 		// Slots are few and hot; resolving key -> full path once per key keeps the
 		// steady-state path allocation-free.
@@ -56,7 +57,14 @@ namespace Saesentsessis.Persistence.Storage
 		// this instance could never coordinate with it. See StorageGate for when it compiles in.
 
 		public FileStorage(string rootDirectory = null, string fileExtension = null)
+			: this(rootDirectory, fileExtension, SystemFileOperations.Instance)
 		{
+		}
+
+		/// <summary>Tests pass their own <paramref name="files"/> to fail each step of a write or a delete.</summary>
+		internal FileStorage(string rootDirectory, string fileExtension, IFileOperations files)
+		{
+			_files = files ?? throw new ArgumentNullException(nameof(files));
 			_fileExtension = ValidateExtension(fileExtension);
 
 			// GetFullPath, not GetPathRoot: the root is the directory saves live in, and it is
@@ -131,7 +139,8 @@ namespace Saesentsessis.Persistence.Storage
 			try
 			{
 				// .bak restore + stat touch the filesystem — keep them off the caller thread.
-				var length = await PersistenceTask.RunOnThreadPool(static state => PrepareRead(state), path, cancellation);
+				var length = await PersistenceTask.RunOnThreadPool(static state => PrepareRead(state.files, state.path),
+					(files: _files, path), cancellation);
 
 				if (length <= 0)
 					return StorageReadResult.NotFound;
@@ -143,9 +152,15 @@ namespace Saesentsessis.Persistence.Storage
 				var command = new NativeArray<ReadCommand>(1, Allocator.Persistent);
 				ReadStatus status;
 
+				// An explicit handle, opened for this read and closed after it. The path overload of
+				// AsyncReadManager.Read keeps the file open in a cache keyed by path, and once a write
+				// replaced the file, the next read went to the old one: a longer save failed as
+				// Truncated, a shorter one came back as the old save's first bytes.
+				var file = AsyncReadManager.OpenFileAsync(path);
+
 				try
 				{
-					var handle = IssueRead(path, result, command, length);
+					var handle = IssueRead(file, result, command, length);
 
 					try
 					{
@@ -159,6 +174,7 @@ namespace Saesentsessis.Persistence.Storage
 				finally
 				{
 					command.Dispose();
+					await CloseAsync(file);
 				}
 
 				if (status == ReadStatus.Complete && !cancellation.IsCancellationRequested)
@@ -187,11 +203,11 @@ namespace Saesentsessis.Persistence.Storage
 			// Zero-copy by contract: the caller guarantees `data` stays valid until this
 			// task completes (see IStorage.WriteAsync remarks), so only the pointer and
 			// length cross the thread hop — no defensive TempJob duplicate.
-			var state = (path, (IntPtr)data.GetUnsafeReadOnlyPtr(), data.Length);
+			var state = (path, (IntPtr)data.GetUnsafeReadOnlyPtr(), data.Length, _files);
 
 			return PersistenceTask.RunOnThreadPool(static boxed =>
 			{
-				var (p, ptr, length) = boxed;
+				var (p, ptr, length, files) = boxed;
 
 				// Blocking rather than async: the whole dance is synchronous and already off the
 				// caller thread, so there is nothing to yield to.
@@ -200,7 +216,7 @@ namespace Saesentsessis.Persistence.Storage
 
 				try
 				{
-					WriteSync(p, ptr, length);
+					WriteSync(files, p, ptr, length);
 				}
 				finally
 				{
@@ -226,7 +242,7 @@ namespace Saesentsessis.Persistence.Storage
 
 			try
 			{
-				WriteInPlace(path, data);
+				WriteInPlace(_files, path, data);
 			}
 			finally
 			{
@@ -237,8 +253,8 @@ namespace Saesentsessis.Persistence.Storage
 		}
 
 		/// <summary>Pointer extraction split out: a raw pointer cannot live across an await.</summary>
-		private static unsafe void WriteInPlace(string path, NativeArray<byte> data)
-			=> WriteSync(path, (IntPtr)data.GetUnsafeReadOnlyPtr(), data.Length);
+		private static unsafe void WriteInPlace(IFileOperations files, string path, NativeArray<byte> data)
+			=> WriteSync(files, path, (IntPtr)data.GetUnsafeReadOnlyPtr(), data.Length);
 #endif
 
 		public BoolTask ExistsAsync(string key, CancellationToken cancellation = default)
@@ -251,8 +267,8 @@ namespace Saesentsessis.Persistence.Storage
 			var path = ResolvePath(key);
 
 			return PersistenceTask.RunOnThreadPool(
-				static boxed => File.Exists(boxed) || File.Exists(boxed + ".bak"),
-				path,
+				static state => state.files.FileExists(state.path) || state.files.FileExists(state.path + BackupSuffix),
+				(files: _files, path),
 				cancellation
 			);
 #endif
@@ -266,7 +282,7 @@ namespace Saesentsessis.Persistence.Storage
 			cancellation.ThrowIfCancellationRequested();
 
 			var path = ResolvePath(key);
-			return File.Exists(path) || File.Exists(path + BackupSuffix);
+			return _files.FileExists(path) || _files.FileExists(path + BackupSuffix);
 		}
 #endif
 
@@ -282,8 +298,9 @@ namespace Saesentsessis.Persistence.Storage
 			// Takes the same lock as the write: deleting a slot while its tmp/bak dance is mid-flight
 			// is the nastier half of the race, since the delete can remove the .bak the writer is
 			// about to move the live file into.
-			return PersistenceTask.RunOnThreadPool(static p =>
+			return PersistenceTask.RunOnThreadPool(static state =>
 				{
+					var (files, p) = state;
 					var gate = StorageGate.Get(p);
 					gate.Enter();
 
@@ -292,13 +309,13 @@ namespace Saesentsessis.Persistence.Storage
 						// Allocate a temporary string.
 						var extraPath = p + ".bak";
 
-						File.Delete(p);
-						File.Delete(extraPath);
+						files.Delete(p);
+						files.Delete(extraPath);
 
 						// Saving one unnecessary string allocation
 						UnsafeStringUtils.Write(extraPath, ".tmp", p.Length);
 
-						File.Delete(extraPath);
+						files.Delete(extraPath);
 					}
 					catch (DirectoryNotFoundException)
 					{
@@ -310,7 +327,7 @@ namespace Saesentsessis.Persistence.Storage
 						gate.Exit();
 					}
 				},
-				path,
+				(files: _files, path),
 				cancellation
 			);
 #endif
@@ -330,9 +347,9 @@ namespace Saesentsessis.Persistence.Storage
 
 			try
 			{
-				File.Delete(path);
-				File.Delete(path + BackupSuffix);
-				File.Delete(path + ".tmp");
+				_files.Delete(path);
+				_files.Delete(path + BackupSuffix);
+				_files.Delete(path + ".tmp");
 			}
 			catch (DirectoryNotFoundException)
 			{
@@ -365,20 +382,20 @@ namespace Saesentsessis.Persistence.Storage
 		/// here: <see cref="SemaphoreSlim"/> is not reentrant, so acquiring at both levels would
 		/// deadlock. Never call this without the gate held for <paramref name="path"/>.
 		/// </remarks>
-		private static long PrepareRead(string path)
+		private static long PrepareRead(IFileOperations files, string path)
 		{
-			var bakPath = path + ".bak";
+			var bakPath = path + BackupSuffix;
 
-			if (File.Exists(path) == false && File.Exists(bakPath))
-				File.Move(bakPath, path);
+			if (files.FileExists(path) == false && files.FileExists(bakPath))
+				files.Move(bakPath, path);
 
-			var info = new FileInfo(path);
-			return info.Exists ? info.Length : -1L;
+			return files.FileLength(path);
 		}
 
 		// Unsafe code is not allowed inside async methods; the read is issued here and
 		// polled from TryReadAsync. The command buffer must stay alive until completion.
-		private static unsafe ReadHandle IssueRead(string path, NativeArray<byte> target, NativeArray<ReadCommand> command, long length)
+		private static unsafe ReadHandle IssueRead(in FileHandle file, NativeArray<byte> target, NativeArray<ReadCommand> command,
+			long length)
 		{
 			command[0] = new ReadCommand
 			{
@@ -387,39 +404,60 @@ namespace Saesentsessis.Persistence.Storage
 				Size = length
 			};
 
-			return AsyncReadManager.Read(path, (ReadCommand*)command.GetUnsafePtr(), 1);
+			var commands = new ReadCommandArray
+			{
+				ReadCommands = (ReadCommand*)command.GetUnsafePtr(),
+				CommandCount = 1
+			};
+
+			// Queued behind the open: no need to wait for the handle first.
+			return AsyncReadManager.Read(file, commands);
 		}
 
-		private static unsafe void WriteSync(string path, IntPtr dataPtr, int length)
+		/// <summary>
+		/// Closes a handle opened for one read and waits for the close by polling, like the read itself:
+		/// <c>JobHandle.Complete</c> is main-thread only, and a caller may be on the thread pool.
+		/// </summary>
+		private static async TaskType CloseAsync(FileHandle file)
+		{
+			if (file.IsValid() == false)
+				return;
+
+			var close = file.Close();
+
+			while (close.IsCompleted == false)
+				await PersistenceTask.Yield();
+		}
+
+		/// <summary>
+		/// The crash-safe write: the new bytes go to <c>.tmp</c> and are flushed, the live file becomes
+		/// <c>.bak</c>, <c>.tmp</c> becomes the live file, and <c>.bak</c> is deleted. A crash at any step
+		/// leaves either the old or the new file readable (<see cref="PrepareRead"/> restores a
+		/// <c>.bak</c> when the live file is missing).
+		/// </summary>
+		private static unsafe void WriteSync(IFileOperations files, string path, IntPtr dataPtr, int length)
 		{
 			var directory = Path.GetDirectoryName(path);
 
-			if (!Directory.Exists(directory))
-				Directory.CreateDirectory(directory!);
-			
-			var tmpPath = path + ".tmp";
-			var bakPath = path + ".bak";
+			if (files.DirectoryExists(directory) == false)
+				files.CreateDirectory(directory!);
 
-			// bufferSize: 1 disables FileStream's internal buffer (useless for one big
-			// Write). No FileOptions.WriteThrough: the single Flush(flushToDisk: true)
-			// below gives the same durability without disabling the OS write cache.
-			using (var stream = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 1))
-			{
-				stream.Write(new ReadOnlySpan<byte>((byte*)dataPtr, length));
-				stream.Flush(flushToDisk: true);
-			}
+			var tmpPath = path + ".tmp";
+			var bakPath = path + BackupSuffix;
+
+			files.WriteAndFlush(tmpPath, new ReadOnlySpan<byte>((byte*)dataPtr, length));
 
 			// Delete first: a stale .bak left behind by a crash between the two moves
 			// must not brick the slot forever (File.Move throws if dest exists, and
 			// the overwrite overload is not part of .NET Standard 2.1).
-			if (File.Exists(path))
+			if (files.FileExists(path))
 			{
-				File.Delete(bakPath);
-				File.Move(path, bakPath);
+				files.Delete(bakPath);
+				files.Move(path, bakPath);
 			}
 
-			File.Move(tmpPath, path);
-			File.Delete(bakPath);
+			files.Move(tmpPath, path);
+			files.Delete(bakPath);
 		}
 
 		#region Enumeration

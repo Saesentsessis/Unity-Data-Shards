@@ -52,10 +52,11 @@ can't describe.
 | `SingleFileSaveLayout` | nothing                                 |
 | `MultiFileSaveLayout`  | one envelope-sized buffer               |
 
-The layouts differ in atomicity, not in copies. Single-file peaks at the whole save and commits it in one atomic
-write. Multi-file peaks the same, writes `N + 1` keys (the dirty shard files first, the envelope last as the commit
-point), and so can leave a slot with shard files from two generations if the process dies between them. The
-envelope only ever references blobs that were written before it.
+The layouts differ in how many keys a save touches, not in copies, and both are all-or-nothing. Single-file peaks at
+the whole save and commits it in one atomic write. Multi-file peaks the same and writes `N + 1` keys: the dirty shard
+files first, each under a new generation's key so no file the previous envelope names is overwritten, then the
+envelope as the commit point, then deletes of the files the commit replaced. A crash at any point loads the previous
+save or the new one. The envelope only ever references blobs that were written before it.
 
 > [!NOTE]
 > **Writing your own `ISaveLayout`?** `HeaderReservation` and `BlobReservation` are default interface members that
@@ -68,7 +69,7 @@ envelope only ever references blobs that were written before it.
 The managed pipeline (`IManagedSaveLayout`) serializes into a pooled `byte[]` instead, with no reservations; the
 package ships no implementation of it yet.
 
-## 2. Envelope Format v4
+## 2. Envelope Format v5
 
 Every save begins with an envelope, at offset 0 of the slot's key in both layouts, so a save's header can be read
 without knowing which layout wrote it (the [Save Viewer](SaveViewer.md) and
@@ -78,16 +79,22 @@ without knowing which layout wrote it (the [Save Viewer](SaveViewer.md) and
 [Checksum:8] | hashed region:
   [FormatVersion:4][Magic:4 "SHRD"][TimestampUtc:8][TypeCount:4][RecordCount:4]
   per type:   [nameLen:4][utf8 name][asmLen:4][utf8 asm][schemaVersion:4]
-  per record: [guid:16][typeIndex:4]      <- one memcpy for the whole block
+  per record: [guid:16][typeIndex:4][generation:4]   <- one memcpy for the whole block
   (single-file layouts append [ranges][payload] here)
 ```
+
+The record's generation names the file a shard lives in, for layouts that never overwrite a shard file
+([`MultiFileSaveLayout`](MultiFileSaveLayout.md)); single-file leaves it at 0. Every save is written in v5. Saves in
+**format v4** (0.4.0 to 0.7.1: the same layout with 20-byte records and no generation) are still read, with every
+generation 0. A release that only knows v4 refuses a v5 save as `UnsupportedVersion`: a save made by a newer version
+is reported as such, not as corrupted.
 
 - **Little-endian only.** The fixed 32-byte header and the record block are written as raw struct memory, so their
   memory layout is the file layout. Every Unity target is little-endian; on a big-endian host the codec throws
   `PlatformNotSupportedException` rather than write files nothing can read back. Variable-length fields go through
   `BinaryPrimitives`. Every header field sits on its natural alignment.
-- **Fixed record stride.** A record is 20 bytes (`Pack = 4`), the same under Mono and IL2CPP, so a save written in
-  the Editor reads in a player.
+- **Fixed record stride.** A record is 24 bytes (`Pack = 4`; 20 in v4), the same under Mono and IL2CPP, so a save
+  written in the Editor reads in a player.
 - **The checksum covers everything after itself.** xxHash3-64 over the rest of the buffer, including the version,
   the magic and the type table: a corrupted type name is as fatal as a corrupted blob, and a flipped version bit
   can't steer the reader to a different decoder. In a single-file save it also covers the ranges and the payload.
@@ -102,8 +109,8 @@ Each type entry stores the shard type's full name, assembly name and schema vers
 
 > [!IMPORTANT]
 > **Format v3 (0.3.x) cannot be read.** Its version field sat outside the checksummed region and its two counts were
-> split across the variable-length type table. v4 was a clean break with no upgrade path; the format may change
-> again before 1.0.
+> split across the variable-length type table. v4 was a clean break with no upgrade path. v5 (0.8.0) reads v4; the
+> format may still change before 1.0, and the package's tests load the saves every release since 0.6.0 wrote.
 
 ## 3. Ownership
 

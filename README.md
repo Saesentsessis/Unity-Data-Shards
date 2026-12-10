@@ -44,7 +44,7 @@ IDataShard[] ──► ISerializer ──► arena (NativeList<byte> / pooled by
                                    │  + ShardBlobRange[] (id, offset, length)
                                    ▼
                               ISaveLayout  (fills the reservations — no payload copy)
-                                   │  envelope codec v4 + xxHash3 checksum
+                                   │  envelope codec v5 + xxHash3 checksum
                                    ▼
                           [TransformStorage]  (optional compression/encryption chain)
                                    ▼
@@ -68,7 +68,7 @@ Unity APIs — even on exception paths.
 snapshot receive only dirty blobs — plus any shard the layout reports it is *not* already
 holding, so a restored shard or a save-as never commits an envelope over missing files. The
 save envelope is cached per slot and invalidated by a `ShardStore` generation counter.
-- **Integrity by Default:** envelope format v4 is little-endian, fully bounds-checked
+- **Integrity by Default:** envelope format v5 is little-endian, fully bounds-checked
 on read, and gated by an xxHash3-64 checksum over everything past the checksum field
 itself — the version, the magic and both counts are inside the hashed region, so a
 flipped version bit cannot steer the reader to a different decoder. Corruption throws
@@ -113,7 +113,7 @@ until 1.0.
 | Type                   | Purpose                                                                            | Reference                                                                                                                                               |
 |------------------------|------------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `SingleFileSaveLayout` | One checksummed file per slot, written atomically.                                 | [Single File Layout](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/SingleFileSaveLayout.md) |
-| `MultiFileSaveLayout`  | An envelope plus one checksummed file per shard; rewrites only changed shards.     | [Multi File Layout](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/MultiFileSaveLayout.md)   |
+| `MultiFileSaveLayout`  | One checksummed file per shard plus an envelope; changed shards only, atomic.      | [Multi File Layout](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/MultiFileSaveLayout.md)   |
 | `ISaveLayout`          | Writing your own layout: reservations, `IIncrementalSaveLayout`, `ISlotKeyMapper`. | [Custom Layouts](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/CustomLayouts.md)            |
 
 **Storages**
@@ -132,7 +132,7 @@ until 1.0.
 |----------------------|-------------------------------------------------|-------------------------------------|
 | `FileStorage`        | 2 GB arena limit                                | anything: this is the default       |
 | `PlayerPrefsStorage` | ~1.5 KB of save data advised; hard cap on Apple | settings, a slot index, small flags |
-| `CloudSaveStorage`   | 1 GiB per file, **200 files per player**        | cloud sync; see [Quotas](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/CloudSaveStorage.md#quotas) |
+| `CloudSaveStorage`   | 1 GiB per file, **200 files per player**        | cloud sync, **with `SingleFileSaveLayout`**; see [Quotas](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/CloudSaveStorage.md#quotas) |
 
 All three can list their slots for a load-game screen; `PlayerPrefsStorage` only on some platforms and only with a
 postfix set (see [Listing slots](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/PlayerPrefsStorage.md#listing-slots)).
