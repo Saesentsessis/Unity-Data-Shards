@@ -32,6 +32,17 @@ namespace Saesentsessis.Persistence.Storage
 			stream.Flush(flushToDisk: true);
 		}
 
+		public void CopyAndFlush(string source, string destination)
+		{
+			File.Copy(source, destination, overwrite: true);
+
+			// File.Copy leaves the bytes in the OS cache; the flush gives the copy the durability
+			// WriteAndFlush gives a write, before a rename makes it a key's live file. Flushing through
+			// a second handle flushes the file, not just what that handle wrote.
+			using var stream = new FileStream(destination, FileMode.Open, FileAccess.ReadWrite, FileShare.None, bufferSize: 1);
+			stream.Flush(flushToDisk: true);
+		}
+
 		public void Move(string source, string destination) => File.Move(source, destination);
 
 		// File.Delete ignores a missing file; on Mono it throws DirectoryNotFoundException for a missing

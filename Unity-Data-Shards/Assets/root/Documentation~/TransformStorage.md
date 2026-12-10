@@ -84,6 +84,8 @@ Constructor parameters, and the same settings on `TransformStorageDescriptor`:
 | `WriteAsync(key, data, ct)`                   | Applies the chain and writes the result to the inner storage.                        |
 | `ExistsAsync(key, ct)`, `DeleteAsync(key, ct)` | Forwarded to the inner storage.                                                     |
 | `PopulateAsync(destination, ct)`              | Forwarded when the inner storage implements `IListableStorage`; otherwise throws.    |
+| `MoveAsync`, `CopyAsync`                      | `IMovableStorage`: move or copy the stored bytes as they are, without running the chain; through the inner storage's own move when it has one, by reading and writing its bytes otherwise. |
+| `WriteKeepingPreviousAsync(key, data, previousKey, ct)` | Applies the chain once, then keeps the previous stored bytes as they are (see [Slot Versions](SlotVersions.md)). |
 | `Dispose()`                                   | Frees the buffers, disposes the transforms and the inner storage.                    |
 
 ## Shipped transforms

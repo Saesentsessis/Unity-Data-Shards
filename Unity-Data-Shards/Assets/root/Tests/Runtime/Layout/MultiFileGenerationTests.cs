@@ -123,7 +123,8 @@ namespace Saesentsessis.Persistence.Tests
 
 			using (var manager = Manager(memory))
 			{
-				var loaded = (await manager.LoadAsync(Slot)).AsShardStore();
+				// LoadAsStoreAsync, so the save stays incremental and the committed generations are kept.
+				var loaded = await manager.LoadAsStoreAsync(Slot);
 				await manager.SaveAsync(Slot, loaded);
 			}
 

@@ -22,6 +22,12 @@ namespace Saesentsessis.Persistence.Storage
 		/// <summary>Creates or truncates <paramref name="path"/>, writes <paramref name="data"/> and flushes it to the disk.</summary>
 		void WriteAndFlush(string path, ReadOnlySpan<byte> data);
 
+		/// <summary>
+		/// Copies <paramref name="source"/> over <paramref name="destination"/> (replacing it) and flushes
+		/// the copy to the disk.
+		/// </summary>
+		void CopyAndFlush(string source, string destination);
+
 		/// <summary>Moves a file; throws if <paramref name="destination"/> exists.</summary>
 		void Move(string source, string destination);
 

@@ -37,6 +37,11 @@ namespace Saesentsessis.Persistence.Tests.Fixtures.Generator
 			"SFG002", "Save fixture folder empty",
 			"The fixture folder for release {0} holds no {1} files: {2}", "SaveFixtures", DiagnosticSeverity.Error, true);
 
+		private static readonly DiagnosticDescriptor FileOutsideConfig = new(
+			"SFG004", "Save fixture file outside a configuration folder",
+			"Save fixture release '{0}': '{1}' lies directly in the release folder; fixtures go in <release>/<configuration>/<key>.bin",
+			"SaveFixtures", DiagnosticSeverity.Error, true);
+
 		private static readonly DiagnosticDescriptor DuplicateRelease = new(
 			"SFG003", "Save fixture release declared twice",
 			"Release {0} is declared more than once", "SaveFixtures", DiagnosticSeverity.Error, true);
@@ -153,6 +158,14 @@ namespace Saesentsessis.Persistence.Tests.Fixtures.Generator
 					// <release folder>/<config>/<key>.bin, where the key may itself contain '/'.
 					var relative = file.Substring(release.Folder.Length).TrimStart('\\', '/').Replace('\\', '/');
 					var separator = relative.IndexOf('/');
+
+					// A file with no configuration folder above it has no configuration to belong to.
+					if (separator <= 0)
+					{
+						output.ReportDiagnostic(Diagnostic.Create(FileOutsideConfig, release.Location, release.Version, relative));
+						continue;
+					}
+
 					var config = relative.Substring(0, separator);
 					var key = relative.Substring(separator + 1, relative.Length - separator - 1 - FileExtension.Length);
 					var bytes = File.ReadAllBytes(file);

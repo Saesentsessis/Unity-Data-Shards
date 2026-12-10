@@ -23,7 +23,17 @@ namespace Saesentsessis.Persistence
 		/// Loads a slot and returns the shards as a queryable <see cref="ShardStore"/>
 		/// instead of a bare list. Convenience over <c>LoadAsync(...).AsShardStore()</c>.
 		/// </summary>
+		/// <remarks>
+		/// Unlike wrapping the list yourself, the manager then knows the store holds the slot's save, so
+		/// the first save of it writes only dirty shards instead of all of them.
+		/// </remarks>
 		public static async ShardStoreTask LoadAsStoreAsync(this SaveManager manager, string slot, CancellationToken cancellation = default)
-			=> (await manager.LoadAsync(slot, cancellation)).AsShardStore();
+		{
+			var shards = await manager.LoadAsync(slot, cancellation);
+			var store = shards.AsShardStore();
+
+			manager.TransferOrigin(slot, shards, store);
+			return store;
+		}
 	}
 }

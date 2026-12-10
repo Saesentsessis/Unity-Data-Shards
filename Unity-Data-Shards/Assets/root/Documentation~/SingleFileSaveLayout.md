@@ -49,6 +49,13 @@ is large and only a few shards change between saves, for example a big world whe
 Both layouts land a save whole or not at all. The trade is more files and more storage calls per save, one listing
 the first time a layout saves a slot, and (in the cloud) Cloud Save's 200-file limit.
 
+### Kept versions
+
+The layout keeps [versions](SlotVersions.md) of a slot (the previous save, backups) as whole save files under
+`slot/<version>`. Over [`FileStorage`](FileStorage.md) keeping the previous save is a rename and costs no extra I/O;
+over any other storage each kept version costs a read and a write of the whole save. Deleting a slot deletes its
+versions.
+
 ## Properties
 
 | Property  | Description                                                                                               | Default  |
@@ -67,8 +74,9 @@ the first time a layout saves a slot, and (in the cloud) Cloud Save's 200-file l
 | `WriteAsync(slot, envelope, payload, ranges, ct)` | Fills the reserved head of `payload`, checksums the whole buffer and hands it to storage as is.                                             |
 | `ReadAsync(slot, allocator, ct)`                  | Reads the key, verifies the checksum, parses the envelope and the blob index. Throws `InvalidOperationException` when the slot has no save. |
 | `ExistsAsync(slot, ct)`                           | Whether the storage has the slot's key.                                                                                                     |
-| `DeleteAsync(slot, ct)`                           | Deletes the slot's key.                                                                                                                     |
-| `TryGetSlot(key, out slot)`                       | `ISlotKeyMapper`: every non-empty key is a slot of its own. Used by [`SaveSlotBrowser`](SaveSlotBrowser.md).                                |
+| `DeleteAsync(slot, ct)`                           | Deletes the slot's key and its [versions](SlotVersions.md) (every `slot/<version>` key a listing finds; `slot/old` over a storage that can't list). |
+| `TryGetSlot(key, out slot)`                       | `ISlotKeyMapper`: every non-empty key is a slot of its own, except a version's `slot/<version>`, which belongs to `slot`. Used by [`SaveSlotBrowser`](SaveSlotBrowser.md). |
+| `IVersionedSaveLayout` members                    | Kept versions: see [Slot Versions](SlotVersions.md). A restore checks the version's checksum before anything is written.                    |
 | `Dispose()`                                       | Disposes the storage.                                                                                                                       |
 
 You normally don't call these yourself: `SaveManager` does. Calling `WriteAsync` directly needs a buffer laid out the

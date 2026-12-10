@@ -65,11 +65,17 @@ decide what it becomes on the medium (a file name, a PlayerPrefs key, a cloud fi
 | `LoadAsStoreAsync(slot, cancellation)`                                   | Extension: `LoadAsync` wrapped in a new [ShardStore](ShardStore.md).                                                                                        |
 | `ExistsAsync(slot, cancellation)`                                        | Whether the slot holds a save.                                                                                                                              |
 | `DeleteAsync(slot, cancellation)`                                        | Deletes the slot and drops what the manager cached for it. Deleting a missing slot does nothing.                                                            |
+| `SaveKeepingPreviousAsync(slot, shards, version, cancellation)`          | `SaveAsync`, keeping the previous save as a [version](SlotVersions.md) (usually `SlotVersionNames.Previous`, `old`). Returns whether there was one.        |
+| `LoadVersionAsync`, `ListVersionsAsync`, `CopyToVersionAsync`, `CopyVersionAsync`, `RenameVersionAsync`, `RestoreVersionAsync`, `DeleteVersionAsync` | Kept versions of a slot: see [Slot Versions](SlotVersions.md). Throw `NotSupportedException` when the layout has none (`SupportsVersions`). |
 | `ImportAsync(pipeline, slot, overwrite, cancellation)`                   | Extension: runs a [ShardImportPipeline](ShardImportPipeline.md) and saves its shards into the slot, unless the slot already holds a save.                   |
 | `Dispose()`                                                              | Releases the manager and the whole chain under it. Deferred while operations are in flight (see [Disposing](#disposing)).                                   |
 
 `AsShardStore()` (an extension on `IReadOnlyList<IDataShard>`) wraps any shard list in a `ShardStore`, and returns
 the list itself when it already is one.
+
+Every member that takes a slot throws `ArgumentNullException` for a null or empty one, and `ArgumentException` for a
+name the layout can't store (`ISaveLayout.ValidateSlot`): a last segment, after a `/`, that is a
+[version name](SlotVersions.md#version-names), or for `MultiFileSaveLayout` a shard file's.
 
 ### SaveManagerBuilder
 
@@ -141,9 +147,19 @@ payload. The arena is freed when the save returns. Details: [Technical Deep Dive
   version, even when the class with that name no longer exists;
 - a blob with a newer version than the class throws (an older build can't read what a newer one wrote).
 
-The result is a new set of shard instances every time. To query it by id, wrap it with `AsShardStore()` or call
-`LoadAsStoreAsync`. Keep using the loaded store for later saves: saving the same store instance is what lets the
-manager reuse its cached envelope.
+The result is a new set of shard instances every time. To query it by id, call `LoadAsStoreAsync`. Keep using the
+loaded store for later saves: saving the same store instance is what lets the manager reuse its cached envelope.
+
+**Incremental saves need the same list.** A shard is clean relative to the slot that loaded or saved it, so the
+manager skips clean shards only when you save the list it last loaded into, or saved from, that slot.
+`LoadAsStoreAsync` counts (the store takes the list's place). Any other list is written whole:
+- shards loaded from another slot;
+- a version from `LoadVersionAsync`;
+- a list you wrapped yourself (`AsShardStore()`, `new ShardStore(...)`). After that first save, the list is the
+  slot's and later saves are incremental again.
+
+Only [`MultiFileSaveLayout`](MultiFileSaveLayout.md) writes changed shards alone; with single-file every save is
+whole anyway.
 
 | Failure                                                 | Exception                                                |
 |---------------------------------------------------------|----------------------------------------------------------|

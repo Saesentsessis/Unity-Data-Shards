@@ -86,6 +86,17 @@ namespace Saesentsessis.Persistence.Core
 		int BlobReservation => 0;
 
 		/// <summary>
+		/// Throws <see cref="ArgumentException"/> for a slot name this layout can't store unambiguously.
+		/// <c>SaveManager</c> calls it on every operation.
+		/// </summary>
+		/// <remarks>
+		/// The default refuses the names <see cref="SlotVersionNames"/> reserves for kept versions. A
+		/// layout with key shapes of its own (<c>MultiFileSaveLayout</c>'s shard files) adds its own rule
+		/// and should keep calling <see cref="SlotVersionNames.ThrowIfReservedSlot"/>.
+		/// </remarks>
+		void ValidateSlot(string slot) => SlotVersionNames.ThrowIfReservedSlot(slot);
+
+		/// <summary>
 		/// Writes the envelope and shard payload to storage. Does not take ownership
 		/// of the buffers; they stay valid until the returned task completes.
 		/// </summary>

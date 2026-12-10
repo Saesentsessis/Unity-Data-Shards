@@ -46,5 +46,8 @@ namespace Saesentsessis.Persistence.Threading
 		/// thread-pool hop and releases after coming back.
 		/// </remarks>
 		public void Exit() => _semaphore?.Release();
+
+		/// <summary>The semaphore behind this hold, or null where gates are compiled out. Test-only: tells gates apart.</summary>
+		internal object Gate => _semaphore;
 	}
 }

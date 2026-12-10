@@ -147,6 +147,21 @@ Single-file maps every key to itself. Multi-file returns the part before the las
 32 hex characters, optionally followed by `-` and 8 more (a shard file and its generation), and the whole key
 otherwise.
 
+### IVersionedSaveLayout
+
+Implement it to support [slot versions](SlotVersions.md): a save that keeps the previous one, and versions read,
+listed, copied, renamed, restored and deleted. Store a version under `SlotVersionNames.BuildKey(slot, version)` in the
+same format as the live save, so every reader of a save reads it too; move and copy keys through
+`StorageKeyOperations`, which uses the storage's `IMovableStorage` when it has one. Your `DeleteAsync` should delete
+the slot's versions, and your `ISlotKeyMapper` should fold version keys into their slot
+(`SlotVersionNames.TryGetVersionKey`).
+
+### Slot names
+
+`SaveManager` calls `ISaveLayout.ValidateSlot(slot)` on every operation. The default refuses the names
+`SlotVersionNames` reserves for versions (a last segment `old` or `backup_<tag>-<time>`); override it when your keys
+have shapes of their own a slot name could collide with, and keep calling `SlotVersionNames.ThrowIfReservedSlot`.
+
 ### Managed layouts
 
 `IManagedSaveLayout` is a managed-memory version of `ISaveLayout`: the arena is a pooled `byte[]`, `WriteAsync` takes
@@ -169,6 +184,7 @@ needs a header copies the payload. Its storage counterpart, `IManagedStorage`, h
 | `ReadAsync(slot, allocator, ct)`                  | Reads the save. Returns envelope, payload and ranges; the caller owns the result.                              |
 | `ExistsAsync(slot, ct)`                           | Whether a save exists for the slot.                                                                            |
 | `DeleteAsync(slot, ct)`                           | Removes everything the slot stored.                                                                            |
+| `ValidateSlot(slot)`                              | Throws `ArgumentException` for a slot name the layout can't store. Default: the reserved version names.       |
 | `Dispose()`                                       | Releases the layout. The shipped layouts dispose their storage here.                                           |
 
 Optional capabilities:
@@ -177,6 +193,7 @@ Optional capabilities:
 |------------------------------------------------|------------------------------------------------------------------------------------------------------|
 | `IIncrementalSaveLayout.GetPersistedIds(slot)` | Ids whose data the layout holds for the slot. Empty: holds nothing.                                  |
 | `ISlotKeyMapper.TryGetSlot(key, out slot)`     | The slot a storage key belongs to, as a slice of the key; `false` for a key the layout never writes. |
+| `IVersionedSaveLayout`                         | Kept versions of a slot; see [Slot Versions](SlotVersions.md).                                       |
 
 Helpers (`Saesentsessis.Persistence.Layout`):
 

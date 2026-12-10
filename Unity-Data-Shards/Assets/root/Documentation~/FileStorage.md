@@ -72,6 +72,20 @@ crash never blocks a later write. `ExistsAsync` counts a `.bak` as a save, and `
 > [!NOTE]
 > An empty file reads as "not found": `TryReadAsync` only returns data for a file with at least one byte.
 
+### Moving and copying keys
+
+`FileStorage` implements `IMovableStorage`, so [kept versions](SlotVersions.md) are made on disk:
+
+- **`WriteKeepingPreviousAsync(key, data, previousKey)`** is the write above with the live file renamed to
+  `previousKey` instead of being deleted, so keeping the previous save costs no extra I/O. A crash leaves the key with
+  the old save or the new one; the previous key holds the save it is being given or the one it held before.
+- **`MoveAsync(source, destination)`** renames the file, replacing the destination through the same `.bak` step.
+- **`CopyAsync(source, destination)`** copies the file into the destination's `.tmp`, flushes it, and renames it into
+  place. The bytes never pass through the game's memory.
+
+All three hold both files' locks (taken in one fixed order, so two of them can't deadlock) and refuse two keys that
+name the same file, letter case included.
+
 ### One operation per file at a time
 
 Two `FileStorage` instances over the same folder name the same files, so the lock that orders operations on a file is
@@ -126,7 +140,7 @@ session.
 | Property        | Description                                                                                                                                                                                                                                                                                  | Default                                          |
 |-----------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|--------------------------------------------------|
 | `rootDirectory` | The folder saves go in. Resolved to a full path once, in the constructor. A relative path resolves against the process's working directory, which differs between the Editor and players: use an absolute one.                                                                               | `Application.persistentDataPath` (null or empty) |
-| `fileExtension` | Appended to every key after a dot. A leading dot is ignored (`".dat"` and `"dat"` are the same). Empty, whitespace, a backslash or a character the platform forbids in file names throws `InvalidPathException`: the extension is what keeps saves apart from their `.tmp` and `.bak` files. | `save` (null)                                    |
+| `fileExtension` | Appended to every key after a dot. A leading dot is ignored (`".dat"` and `"dat"` are the same). Empty, whitespace, a backslash, a character the platform forbids in file names, or an extension ending in `.tmp` or `.bak` (any case) throws `InvalidPathException`: the extension is what keeps saves apart from their `.tmp` and `.bak` files. | `save` (null)                                    |
 
 `FileStorageDescriptor` has the same two fields for the Inspector: an empty root means `persistentDataPath`, and the
 extension defaults to `save` (see [Descriptors](Descriptors.md)).
@@ -139,6 +153,9 @@ extension defaults to `save` (see [Descriptors](Descriptors.md)).
 | `WriteAsync(key, data, ct)`        | Writes `data` with the tmp/bak sequence, on a pool thread. Doesn't copy: `data` must stay valid until the task completes.                                                    |
 | `ExistsAsync(key, ct)`             | Whether the file or its `.bak` exists.                                                                                                                                       |
 | `DeleteAsync(key, ct)`             | Deletes the file and its `.bak` and `.tmp`. Folders, even empty ones, are left in place.                                                                                     |
+| `MoveAsync(source, destination, ct)` | `IMovableStorage`: renames the file, replacing `destination`. False when `source` has no file.                                                                          |
+| `CopyAsync(source, destination, ct)` | `IMovableStorage`: copies the file on disk, replacing `destination`. False when `source` has no file.                                                                   |
+| `WriteKeepingPreviousAsync(key, data, previousKey, ct)` | `IMovableStorage`: the crash-safe write, renaming the previous file to `previousKey`. Returns whether there was one.                                  |
 | `PopulateAsync(destination, ct)`   | `IListableStorage`: appends one `StorageKeyInfo` (key, size, last write time) per save file under the root and returns how many it added. Doesn't clear `destination`.       |
 | `Dispose()`                        | Clears the path cache. The process-wide file locks stay, since other storages may share them.                                                                                |
 

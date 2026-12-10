@@ -1,5 +1,8 @@
 using System;
 using System.Buffers;
+#if ENABLE_PERSISTENCE_SAFE_CONCURRENCY
+using System.Collections.Concurrent;
+#endif
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Threading;
@@ -7,16 +10,19 @@ using Saesentsessis.Persistence.Buffers;
 using Saesentsessis.Persistence.Core;
 using Saesentsessis.Persistence.Layout;
 using Saesentsessis.Persistence.Threading;
+using Saesentsessis.Persistence.Utils;
 using Unity.Collections;
 using UnityEngine.Pool;
 #if PERSISTENCE_HAS_UNITASK
 using TaskType = Cysharp.Threading.Tasks.UniTask;
 using BoolTask = Cysharp.Threading.Tasks.UniTask<bool>;
+using IntTask = Cysharp.Threading.Tasks.UniTask<int>;
 using LoadResultTask = Cysharp.Threading.Tasks.UniTask<System.Collections.Generic.IReadOnlyList<Saesentsessis.Persistence.Core.IDataShard>>;
 using ShardArrayTask = Cysharp.Threading.Tasks.UniTask<Saesentsessis.Persistence.Core.IDataShard[]>;
 #else
 using TaskType = System.Threading.Tasks.Task;
 using BoolTask = System.Threading.Tasks.Task<bool>;
+using IntTask = System.Threading.Tasks.Task<int>;
 using LoadResultTask = System.Threading.Tasks.Task<System.Collections.Generic.IReadOnlyList<Saesentsessis.Persistence.Core.IDataShard>>;
 using ShardArrayTask = System.Threading.Tasks.Task<Saesentsessis.Persistence.Core.IDataShard[]>;
 #endif
@@ -42,6 +48,17 @@ namespace Saesentsessis.Persistence
 		// build, and one can then release pooled arrays the other has already handed to the
 		// pipeline. Serialising per slot is the fix; SlotGate documents what each build pays.
 		private readonly SlotGate _slotGate = new();
+
+		// The shard list each slot was last loaded into or saved from, held weakly. A clean shard is only
+		// "already on storage" for the slot whose load or save cleared it: a list loaded from another slot,
+		// or from a kept version, is clean too, and skipping its clean shards would leave the slot's older
+		// files in place. So the layout's membership is trusted only for that same list; any other list
+		// is written whole. Saves to different slots run at once under safe concurrency.
+#if ENABLE_PERSISTENCE_SAFE_CONCURRENCY
+		private readonly ConcurrentDictionary<string, WeakReference<object>> _slotOrigins = new();
+#else
+		private readonly Dictionary<string, WeakReference<object>> _slotOrigins = new();
+#endif
 
 		// Disposal is deferred while anything is in flight: an operation that has started keeps
 		// reading the cached envelope, the slot's range buffer and the layout until it returns, so
@@ -81,9 +98,40 @@ namespace Saesentsessis.Persistence
 		/// a thread-pool thread, so a mid-save mutation is a data race, and its dirty flag
 		/// would be lost by the post-save <see cref="IDataShard.ClearDirty"/> pass.
 		/// </remarks>
-		public async TaskType SaveAsync(string slot, IReadOnlyList<IDataShard> shards, CancellationToken cancellation = default)
+		public TaskType SaveAsync(string slot, IReadOnlyList<IDataShard> shards, CancellationToken cancellation = default)
 		{
 			EnsureSlotIsValid(slot);
+
+#if PERSISTENCE_HAS_UNITASK
+			return SaveCoreAsync(slot, shards, null, cancellation).AsUniTask();
+#else
+			return SaveCoreAsync(slot, shards, null, cancellation);
+#endif
+		}
+
+		/// <summary>
+		/// <see cref="SaveAsync"/>, keeping the save the slot held before as the version
+		/// <paramref name="keepPreviousAs"/> (replacing that version). Returns whether there was a
+		/// previous save to keep.
+		/// </summary>
+		/// <remarks>
+		/// Usually <see cref="SlotVersionNames.Previous"/>. Over <c>FileStorage</c> keeping it costs no extra
+		/// I/O (the file is renamed, not copied); see <see cref="IVersionedSaveLayout"/> for the rest.
+		/// </remarks>
+		/// <exception cref="NotSupportedException">The layout doesn't implement <see cref="IVersionedSaveLayout"/>.</exception>
+		public BoolTask SaveKeepingPreviousAsync(string slot, IReadOnlyList<IDataShard> shards, string keepPreviousAs,
+			CancellationToken cancellation = default)
+		{
+			EnsureSlotIsValid(slot);
+			SlotVersionNames.ThrowIfInvalid(keepPreviousAs, nameof(keepPreviousAs));
+			RequireVersions();
+
+			return SaveCoreAsync(slot, shards, keepPreviousAs, cancellation);
+		}
+
+		private async BoolTask SaveCoreAsync(string slot, IReadOnlyList<IDataShard> shards, string keepPreviousAs,
+			CancellationToken cancellation)
+		{
 
 			var count = shards.Count;
 
@@ -97,6 +145,7 @@ namespace Saesentsessis.Persistence
 			var snapshot = count > 0 ? new NativeBitArray(count, Allocator.Persistent) : default;
 			var envelope = default(SaveEnvelope);
 			var releaseEnvelope = false;
+			bool kept;
 
 			// Entering can fail — a cancelled wait, or the overlap detector refusing a second
 			// operation — and a gate that was never entered must not be exited: that would release
@@ -111,17 +160,19 @@ namespace Saesentsessis.Persistence
 				// Inside the gate: the layout's view of what it holds is only stable while nothing
 				// else is committing to this slot.
 				var blobCount = CaptureBlobSet(slot, shards, snapshot,
-					_pipeline.RequiresFullSnapshot, _pipeline.Incremental);
+					_pipeline.RequiresFullSnapshot, IsOrigin(slot, shards) ? _pipeline.Incremental : null);
 
 				envelope = GetOrBuildEnvelope(slot, shards, out releaseEnvelope);
 				envelope.TimestampUtc = DateTime.UtcNow.Ticks;
 				
-				await _pipeline.SaveAsync(slot, envelope, shards, snapshot, blobCount, cancellation);
+				kept = await _pipeline.SaveAsync(slot, keepPreviousAs, envelope, shards, snapshot, blobCount, cancellation);
 
 				// Success: clear dirty state only for shards that were actually captured.
 				for (var i = 0; i < count; i++)
 					if (snapshot.IsSet(i))
 						shards[i].ClearDirty();
+
+				SetOrigin(slot, shards);
 			}
 			finally
 			{
@@ -137,11 +188,30 @@ namespace Saesentsessis.Persistence
 				// Last: everything this save borrowed from the manager has been handed back.
 				LeaveOperation();
 			}
+
+			return kept;
 		}
 
-		public async LoadResultTask LoadAsync(string slot, CancellationToken cancellation = default)
+		public LoadResultTask LoadAsync(string slot, CancellationToken cancellation = default)
 		{
 			EnsureSlotIsValid(slot);
+
+			return LoadCoreAsync(slot, null, cancellation);
+		}
+
+		/// <summary>Loads a kept version of the slot, exactly as <see cref="LoadAsync"/> loads the live save.</summary>
+		/// <exception cref="NotSupportedException">The layout doesn't implement <see cref="IVersionedSaveLayout"/>.</exception>
+		public LoadResultTask LoadVersionAsync(string slot, string version, CancellationToken cancellation = default)
+		{
+			EnsureSlotIsValid(slot);
+			SlotVersionNames.ThrowIfInvalid(version);
+			RequireVersions();
+
+			return LoadCoreAsync(slot, version, cancellation);
+		}
+
+		private async LoadResultTask LoadCoreAsync(string slot, string version, CancellationToken cancellation)
+		{
 			EnterOperation();
 
 			try
@@ -150,10 +220,16 @@ namespace Saesentsessis.Persistence
 
 				try
 				{
-					var shards = await _pipeline.LoadAsync(slot, _migrations, cancellation);
+					var shards = await _pipeline.LoadAsync(slot, version, _migrations, cancellation);
 
 					for (var i = shards.Length - 1; i >= 0; i--)
 						shards[i].ClearDirty();
+
+					// A version's shards are clean, but they are not what the slot holds.
+					if (version == null)
+						SetOrigin(slot, shards);
+					else
+						_slotOrigins.Remove(slot);
 
 					return shards;
 				}
@@ -199,6 +275,8 @@ namespace Saesentsessis.Persistence
 					if (_envelopeCache.Remove(slot, out var stale))
 						ReleaseEnvelope(stale.Envelope);
 
+					_slotOrigins.Remove(slot);
+
 					await _pipeline.DeleteAsync(slot, cancellation);
 				}
 				finally
@@ -211,6 +289,217 @@ namespace Saesentsessis.Persistence
 				LeaveOperation();
 			}
 		}
+
+		#region Versions
+
+		/// <summary>Appends the slot's kept versions to <paramref name="destination"/> and returns how many.</summary>
+		/// <exception cref="NotSupportedException">
+		/// The layout doesn't implement <see cref="IVersionedSaveLayout"/>, or the storage can't list.
+		/// </exception>
+		public async IntTask ListVersionsAsync(string slot, IList<SlotVersionInfo> destination, CancellationToken cancellation = default)
+		{
+			EnsureSlotIsValid(slot);
+			var versions = RequireVersions();
+			EnterOperation();
+
+			try
+			{
+				await _slotGate.EnterAsync(slot, cancellation);
+
+				try
+				{
+					return await versions.ListVersionsAsync(slot, destination, cancellation);
+				}
+				finally
+				{
+					_slotGate.Exit(slot);
+				}
+			}
+			finally
+			{
+				LeaveOperation();
+			}
+		}
+
+		/// <summary>
+		/// Copies the live save to the version <paramref name="version"/> (replacing it) without saving: a
+		/// "back up now". Returns false when the slot has no save.
+		/// </summary>
+		public BoolTask CopyToVersionAsync(string slot, string version, CancellationToken cancellation = default)
+			=> CopyVersionAsync(slot, null, version, cancellation);
+
+		/// <summary>
+		/// Copies the live save (<paramref name="from"/> null) or a version to the version
+		/// <paramref name="to"/>, replacing it. Returns false when there is nothing to copy.
+		/// </summary>
+		public async BoolTask CopyVersionAsync(string slot, string from, string to, CancellationToken cancellation = default)
+		{
+			EnsureSlotIsValid(slot);
+
+			if (from != null)
+				SlotVersionNames.ThrowIfInvalid(from, nameof(from));
+
+			SlotVersionNames.ThrowIfInvalid(to, nameof(to));
+			var versions = RequireVersions();
+			EnterOperation();
+
+			try
+			{
+				await _slotGate.EnterAsync(slot, cancellation);
+
+				try
+				{
+					return await versions.CopyVersionAsync(slot, from, to, cancellation);
+				}
+				finally
+				{
+					_slotGate.Exit(slot);
+				}
+			}
+			finally
+			{
+				LeaveOperation();
+			}
+		}
+
+		/// <summary>Renames a version, replacing <paramref name="to"/>. Returns false when there is no version <paramref name="from"/>.</summary>
+		public async BoolTask RenameVersionAsync(string slot, string from, string to, CancellationToken cancellation = default)
+		{
+			EnsureSlotIsValid(slot);
+			SlotVersionNames.ThrowIfInvalid(from, nameof(from));
+			SlotVersionNames.ThrowIfInvalid(to, nameof(to));
+			var versions = RequireVersions();
+			EnterOperation();
+
+			try
+			{
+				await _slotGate.EnterAsync(slot, cancellation);
+
+				try
+				{
+					return await versions.RenameVersionAsync(slot, from, to, cancellation);
+				}
+				finally
+				{
+					_slotGate.Exit(slot);
+				}
+			}
+			finally
+			{
+				LeaveOperation();
+			}
+		}
+
+		/// <summary>
+		/// Makes a kept version the live save again. The version stays; the live save is kept as
+		/// <paramref name="keepPreviousAs"/> when given (naming the restored version there swaps the two).
+		/// </summary>
+		/// <remarks>
+		/// The version is checked before anything changes: a damaged one throws
+		/// <see cref="SaveCorruptedException"/> and the live save stays. Shards loaded before the restore
+		/// are stale: load the slot again before saving it.
+		/// </remarks>
+		public async TaskType RestoreVersionAsync(string slot, string version, string keepPreviousAs = null,
+			CancellationToken cancellation = default)
+		{
+			EnsureSlotIsValid(slot);
+			SlotVersionNames.ThrowIfInvalid(version);
+
+			if (keepPreviousAs != null)
+				SlotVersionNames.ThrowIfInvalid(keepPreviousAs, nameof(keepPreviousAs));
+
+			var versions = RequireVersions();
+			EnterOperation();
+
+			try
+			{
+				await _slotGate.EnterAsync(slot, cancellation);
+
+				try
+				{
+					// The live save is replaced, so the envelope cached from it goes, as on a delete, and no
+					// shard list in memory matches the slot any more.
+					if (_envelopeCache.Remove(slot, out var stale))
+						ReleaseEnvelope(stale.Envelope);
+
+					_slotOrigins.Remove(slot);
+
+					await versions.RestoreVersionAsync(slot, version, keepPreviousAs, cancellation);
+				}
+				finally
+				{
+					_slotGate.Exit(slot);
+				}
+			}
+			finally
+			{
+				LeaveOperation();
+			}
+		}
+
+		/// <summary>Deletes a kept version; a missing one is not an error.</summary>
+		public async TaskType DeleteVersionAsync(string slot, string version, CancellationToken cancellation = default)
+		{
+			EnsureSlotIsValid(slot);
+			SlotVersionNames.ThrowIfInvalid(version);
+			var versions = RequireVersions();
+			EnterOperation();
+
+			try
+			{
+				await _slotGate.EnterAsync(slot, cancellation);
+
+				try
+				{
+					await versions.DeleteVersionAsync(slot, version, cancellation);
+				}
+				finally
+				{
+					_slotGate.Exit(slot);
+				}
+			}
+			finally
+			{
+				LeaveOperation();
+			}
+		}
+
+		/// <summary>Whether the layout keeps versions (<see cref="IVersionedSaveLayout"/>).</summary>
+		public bool SupportsVersions => _pipeline.Versions != null;
+
+		// Never [Conditional]: a version call on a layout without versions is caller input.
+		private IVersionedSaveLayout RequireVersions()
+			=> _pipeline.Versions ?? throw new NotSupportedException(
+				"[SaveManager] The layout doesn't implement IVersionedSaveLayout, so it can't keep versions of a slot.");
+
+		#endregion
+
+		#region Slot origins
+
+		/// <summary>Whether <paramref name="shards"/> is the list the slot was last loaded into or saved from.</summary>
+		private bool IsOrigin(string slot, IReadOnlyList<IDataShard> shards)
+			=> _slotOrigins.TryGetValue(slot, out var origin) && origin.TryGetTarget(out var target) && ReferenceEquals(target, shards);
+
+		// Reuses the slot's WeakReference: the steady state (one list saved to one slot) allocates nothing.
+		private void SetOrigin(string slot, object shards)
+		{
+			if (_slotOrigins.TryGetValue(slot, out var origin))
+				origin.SetTarget(shards);
+			else
+				_slotOrigins[slot] = new WeakReference<object>(shards);
+		}
+
+		/// <summary>
+		/// Hands a slot's origin from the list a load returned to the store built from it
+		/// (<see cref="ShardStoreExtensions.LoadAsStoreAsync"/>), so saving that store stays incremental.
+		/// </summary>
+		internal void TransferOrigin(string slot, object from, object to)
+		{
+			if (_slotOrigins.TryGetValue(slot, out var origin) && origin.TryGetTarget(out var target) && ReferenceEquals(target, from))
+				origin.SetTarget(to);
+		}
+
+		#endregion
 
 		#region Blob capture
 
@@ -585,10 +874,13 @@ namespace Saesentsessis.Persistence
 		// Deliberately NOT [Conditional]: this validates caller input on a public entry point. A null
 		// slot that survives to the storage layer fails there in a backend-specific way that says
 		// nothing about the actual mistake. One null check per save is not a cost worth stripping.
-		private static void EnsureSlotIsValid(string slot)
+		// The layout then refuses names it can't store unambiguously (ISaveLayout.ValidateSlot).
+		private void EnsureSlotIsValid(string slot)
 		{
 			if (string.IsNullOrEmpty(slot))
 				throw new ArgumentNullException(nameof(slot));
+
+			_pipeline.ValidateSlot(slot);
 		}
 		
 		private interface IPipeline : IDisposable
@@ -598,8 +890,16 @@ namespace Saesentsessis.Persistence
 			/// <summary>The layout's membership capability, or null when it has none.</summary>
 			IIncrementalSaveLayout Incremental { get; }
 
-			TaskType SaveAsync(string slot, SaveEnvelope envelope, IReadOnlyList<IDataShard> shards, NativeBitArray snapshot, int blobCount, CancellationToken cancellation);
-			ShardArrayTask LoadAsync(string slot, MigrationRegistry migrations, CancellationToken cancellation);
+			/// <summary>The layout's version capability, or null when it has none.</summary>
+			IVersionedSaveLayout Versions { get; }
+
+			void ValidateSlot(string slot);
+
+			/// <summary>Writes the save, keeping the previous one as <paramref name="keepPreviousAs"/> when given; returns whether one was kept.</summary>
+			BoolTask SaveAsync(string slot, string keepPreviousAs, SaveEnvelope envelope, IReadOnlyList<IDataShard> shards, NativeBitArray snapshot, int blobCount, CancellationToken cancellation);
+
+			/// <summary>Loads the live save, or the version <paramref name="version"/> when given.</summary>
+			ShardArrayTask LoadAsync(string slot, string version, MigrationRegistry migrations, CancellationToken cancellation);
 			BoolTask ExistsAsync(string slot, CancellationToken cancellation);
 			TaskType DeleteAsync(string slot, CancellationToken cancellation);
 		}
@@ -620,12 +920,14 @@ namespace Saesentsessis.Persistence
 
 			// Resolved once: the cast is a type test per save otherwise, and the answer cannot change.
 			private readonly IIncrementalSaveLayout _incremental;
+			private readonly IVersionedSaveLayout _versions;
 
 			public UnmanagedPipeline(ISerializer serializer, ISaveLayout layout)
 			{
 				_serializer = serializer;
 				_layout = layout;
 				_incremental = layout as IIncrementalSaveLayout;
+				_versions = layout as IVersionedSaveLayout;
 
 				WarnIfIncrementalWithoutMembership(layout, layout.RequiresFullSnapshot);
 			}
@@ -634,7 +936,11 @@ namespace Saesentsessis.Persistence
 
 			public IIncrementalSaveLayout Incremental => _incremental;
 
-			public async TaskType SaveAsync(string slot, SaveEnvelope envelope, IReadOnlyList<IDataShard> shards,
+			public IVersionedSaveLayout Versions => _versions;
+
+			public void ValidateSlot(string slot) => _layout.ValidateSlot(slot);
+
+			public async BoolTask SaveAsync(string slot, string keepPreviousAs, SaveEnvelope envelope, IReadOnlyList<IDataShard> shards,
 				NativeBitArray snapshot, int blobCount, CancellationToken cancellation)
 			{
 				var background = _serializer.SupportsBackgroundSerialization && PersistenceTask.HasThreadPool;
@@ -665,7 +971,13 @@ namespace Saesentsessis.Persistence
 
 					_arenaSizeHints[slot] = arena.WrittenLength;
 
-					await _layout.WriteAsync(slot, envelope, arena.AsArray(), ranges, cancellation);
+					if (keepPreviousAs == null)
+					{
+						await _layout.WriteAsync(slot, envelope, arena.AsArray(), ranges, cancellation);
+						return false;
+					}
+
+					return await _versions.WriteKeepingPreviousAsync(slot, keepPreviousAs, envelope, arena.AsArray(), ranges, cancellation);
 				}
 				finally
 				{
@@ -710,9 +1022,11 @@ namespace Saesentsessis.Persistence
 					buffer.Dispose();
 			}
 
-			public async ShardArrayTask LoadAsync(string slot, MigrationRegistry migrations, CancellationToken cancellation)
+			public async ShardArrayTask LoadAsync(string slot, string version, MigrationRegistry migrations, CancellationToken cancellation)
 			{
-				var result = await _layout.ReadAsync(slot, Allocator.Persistent, cancellation);
+				var result = version == null
+					? await _layout.ReadAsync(slot, Allocator.Persistent, cancellation)
+					: await _versions.ReadVersionAsync(slot, version, Allocator.Persistent, cancellation);
 
 				try
 				{
@@ -811,7 +1125,12 @@ namespace Saesentsessis.Persistence
 
 			public IIncrementalSaveLayout Incremental => _incremental;
 
-			public async TaskType SaveAsync(string slot, SaveEnvelope envelope, IReadOnlyList<IDataShard> shards,
+			// No managed layout keeps versions yet (no shipped implementation at all).
+			public IVersionedSaveLayout Versions => null;
+
+			public void ValidateSlot(string slot) => SlotVersionNames.ThrowIfReservedSlot(slot);
+
+			public async BoolTask SaveAsync(string slot, string keepPreviousAs, SaveEnvelope envelope, IReadOnlyList<IDataShard> shards,
 				NativeBitArray snapshot, int blobCount, CancellationToken cancellation)
 			{
 				var background = _serializer.SupportsBackgroundSerialization && PersistenceTask.HasThreadPool;
@@ -834,6 +1153,8 @@ namespace Saesentsessis.Persistence
 
 					await _layout.WriteAsync(slot, envelope, arena.WrittenMemory,
 						ranges.AsMemory(0, blobCount), cancellation);
+
+					return false;
 				}
 				finally
 				{
@@ -845,7 +1166,7 @@ namespace Saesentsessis.Persistence
 				}
 			}
 
-			public async ShardArrayTask LoadAsync(string slot, MigrationRegistry migrations, CancellationToken cancellation)
+			public async ShardArrayTask LoadAsync(string slot, string version, MigrationRegistry migrations, CancellationToken cancellation)
 			{
 				var result = await _layout.ReadAsync(slot, cancellation);
 
@@ -1035,6 +1356,7 @@ namespace Saesentsessis.Persistence
 				ReleaseEnvelope(entry.Envelope);
 
 			_envelopeCache.Clear();
+			_slotOrigins.Clear();
 			_slotGate.Dispose();
 			_pipeline.Dispose();
 		}

@@ -29,9 +29,9 @@ namespace Saesentsessis.Persistence.Tests
 	/// operation is logged when it starts and its outcome filled in when it ends, so the log keeps
 	/// start order. Owns and disposes the inner storage unless told otherwise.
 	/// </remarks>
-	public sealed class FaultInjectingStorage : IStorage, IListableStorage
+	public class FaultInjectingStorage : IStorage, IListableStorage
 	{
-		private const int KindCount = 5;
+		private const int KindCount = 8;
 
 		public readonly List<Operation> Log = new();
 
@@ -121,7 +121,7 @@ namespace Saesentsessis.Persistence.Tests
 			return builder.ToString();
 		}
 
-		private int Start(OperationKind kind, string key, int length, out Fault fault)
+		private protected int Start(OperationKind kind, string key, int length, out Fault fault)
 		{
 			var occurrence = ++_occurrences[(int)kind];
 			var index = Log.Count;
@@ -158,13 +158,13 @@ namespace Saesentsessis.Persistence.Tests
 			return index;
 		}
 
-		private void Finish(int index, OperationOutcome outcome, int length = -2)
+		private protected void Finish(int index, OperationOutcome outcome, int length = -2)
 		{
 			var operation = Log[index];
 			Log[index] = new Operation(operation.Kind, operation.Key, length == -2 ? operation.Length : length, outcome);
 		}
 
-		private async TaskType DelayAsync(OperationKind kind, CancellationToken cancellation)
+		private protected async TaskType DelayAsync(OperationKind kind, CancellationToken cancellation)
 		{
 			var milliseconds = _delays[(int)kind];
 			if (milliseconds > 0)
@@ -291,6 +291,11 @@ namespace Saesentsessis.Persistence.Tests
 			Exists = 2,
 			Delete = 3,
 			List = 4,
+
+			/// <summary><see cref="MovableFaultInjectingStorage"/> only.</summary>
+			Move = 5,
+			Copy = 6,
+			WriteKeepingPrevious = 7,
 		}
 
 		public enum OperationOutcome
@@ -323,14 +328,14 @@ namespace Saesentsessis.Persistence.Tests
 				=> $"{Kind} {Key ?? "(all)"}{(Length >= 0 ? $" [{Length}]" : string.Empty)} {Outcome}";
 		}
 
-		private enum FaultAction
+		private protected enum FaultAction
 		{
 			Fail = 0,
 			Tear = 1,
 			Lose = 2,
 		}
 
-		private sealed class Fault
+		private protected sealed class Fault
 		{
 			private readonly OperationKind? _kind;
 			private readonly int _occurrence;

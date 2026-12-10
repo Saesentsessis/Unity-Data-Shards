@@ -30,6 +30,11 @@
     },
     "samples": [
         {
+            "displayName": "Backups",
+            "description": "A save policy on slot versions: the previous save kept as 'old', timed automatic backups, manual backups, and a load that restores the newest version that loads. Needs no extra package.",
+            "path": "Samples~/Backups"
+        },
+        {
             "displayName": "System.Text.Json Serializer",
             "description": "ISerializer backed by System.Text.Json with a zero-alloc SerializableGuid converter. Requires the System.Text.Json DLL.",
             "path": "Samples~/SystemTextJson"

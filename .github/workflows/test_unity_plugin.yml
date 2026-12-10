@@ -125,8 +125,10 @@ jobs:
           UNITASK_VERSION: ${{ inputs.unitaskVersion }}
           NEWTONSOFT_VERSION: ${{ inputs.newtonsoftVersion }}
         run: |
+          # The Backups sample needs no other package, so its tests run in every variant.
           python3 .github/scripts/configure_test_project.py "$PROJECT_PATH" \
-            --defines "$DEFINES" --unitask "$UNITASK_VERSION" --newtonsoft "$NEWTONSOFT_VERSION"
+            --defines "$DEFINES" --unitask "$UNITASK_VERSION" --newtonsoft "$NEWTONSOFT_VERSION" \
+            --samples "Backups"
           git --no-pager diff --stat -- "$PROJECT_PATH"
 
       # --------------------------------------------------------------------- #
@@ -254,6 +256,9 @@ jobs:
 
           # The lock file is generated (not tracked) and would pin the added packages for the next resolve.
           sudo rm -f "$PROJECT_PATH/Packages/packages-lock.json"
+
+          # Imported samples are copies of the package's Samples~ folders, not tracked.
+          sudo rm -rf "$PROJECT_PATH/Assets/Samples" "$PROJECT_PATH/Assets/Samples.meta"
 
           for package in com.cysharp.unitask com.unity.nuget.newtonsoft-json; do
             if [ -d "$PROJECT_PATH/Library/PackageCache" ]; then

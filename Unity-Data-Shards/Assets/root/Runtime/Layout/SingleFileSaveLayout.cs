@@ -1,19 +1,24 @@
 using System;
 using System.Buffers.Binary;
+using System.Collections.Generic;
 using System.Threading;
 #if PERSISTENCE_HAS_UNITASK
 using TaskType = Cysharp.Threading.Tasks.UniTask;
 using BoolTask = Cysharp.Threading.Tasks.UniTask<bool>;
+using IntTask = Cysharp.Threading.Tasks.UniTask<int>;
 using SaveLayoutTask = Cysharp.Threading.Tasks.UniTask<Saesentsessis.Persistence.Layout.SaveLayoutResult>;
 #else
 using TaskType = System.Threading.Tasks.Task;
 using BoolTask = System.Threading.Tasks.Task<bool>;
+using IntTask = System.Threading.Tasks.Task<int>;
 using SaveLayoutTask = System.Threading.Tasks.Task<Saesentsessis.Persistence.Layout.SaveLayoutResult>;
 #endif
 using Saesentsessis.Persistence.Buffers;
 using Saesentsessis.Persistence.Core;
+using Saesentsessis.Persistence.Storage;
 using Unity.Collections;
 using Unity.Collections.LowLevel.Unsafe;
+using UnityEngine.Pool;
 
 namespace Saesentsessis.Persistence.Layout
 {
@@ -32,8 +37,15 @@ namespace Saesentsessis.Persistence.Layout
 	/// one buffer, no second arena, peak memory equal to the save. That the envelope must precede
 	/// the payload turned out not to force a copy at all; it only forces the size to be known
 	/// exactly, which <see cref="EnvelopeCodec.ExactEncodedSize"/> supplies.
+	/// <para>
+	/// <b>Kept versions</b> (<see cref="IVersionedSaveLayout"/>) are whole save files under
+	/// <c>slot/&lt;version&gt;</c>. Over a storage that implements <see cref="IMovableStorage"/>
+	/// (<c>FileStorage</c>, and <c>TransformStorage</c> over it) keeping the previous save is a rename and
+	/// costs nothing extra; over any other storage (Cloud Save, PlayerPrefs) each kept version costs a
+	/// read and a write of the whole save. Deleting a slot deletes its versions.
+	/// </para>
 	/// </remarks>
-	public sealed class SingleFileSaveLayout : ISaveLayout, ISlotKeyMapper
+	public sealed class SingleFileSaveLayout : ISaveLayout, ISlotKeyMapper, IVersionedSaveLayout
 	{
 		// guid(16) + offset(4) + length(4)
 		private const int RangeSize = 24;
@@ -42,6 +54,8 @@ namespace Saesentsessis.Persistence.Layout
 
 		// One per layout, re-pointed at each save's reserved header. Never per-save garbage.
 		private readonly FixedBufferWriter _headerWriter = new();
+
+		private readonly SlotVersionCatalog _versions = new();
 
 		public SingleFileSaveLayout(IStorage storage)
 		{
@@ -70,19 +84,25 @@ namespace Saesentsessis.Persistence.Layout
 		public TaskType WriteAsync(string slot, SaveEnvelope envelope, NativeArray<byte> payload,
 			NativeArray<ShardBlobRange> ranges, CancellationToken cancellation = default)
 		{
+			SlotVersionNames.ThrowIfReservedSlot(slot);
 			PackHeader(envelope, payload, ranges);
 
 			return _storage.WriteAsync(slot, payload, cancellation);
 		}
 
-		public async SaveLayoutTask ReadAsync(string slot, Allocator allocator, CancellationToken cancellation = default)
+		public SaveLayoutTask ReadAsync(string slot, Allocator allocator, CancellationToken cancellation = default)
+			=> ReadKeyAsync(slot, slot, allocator, cancellation);
+
+		private async SaveLayoutTask ReadKeyAsync(string key, string slot, Allocator allocator, CancellationToken cancellation)
 		{
 			// Read in the caller's allocator: the file becomes the result's buffer and the payload a view
 			// into it, so loading copies nothing.
-			var read = await _storage.TryReadAsync(slot, allocator, cancellation);
+			var read = await _storage.TryReadAsync(key, allocator, cancellation);
 
 			if (!read.Found)
-				throw new InvalidOperationException($"No save found for slot '{slot}'.");
+				throw new InvalidOperationException(key == slot
+					? $"No save found for slot '{slot}'."
+					: $"No version '{key[(slot.Length + 1)..]}' found for slot '{slot}'.");
 
 			try
 			{
@@ -99,16 +119,184 @@ namespace Saesentsessis.Persistence.Layout
 		public BoolTask ExistsAsync(string slot, CancellationToken cancellation = default)
 			=> _storage.ExistsAsync(slot, cancellation);
 
-		public TaskType DeleteAsync(string slot, CancellationToken cancellation = default)
-			=> _storage.DeleteAsync(slot, cancellation);
+		/// <remarks>
+		/// Deletes the slot's versions too, first: every <c>slot/&lt;version&gt;</c> key a listing finds, or,
+		/// over a storage that can't list, <c>slot/old</c>, the one version name that isn't dated. A crash part
+		/// way then leaves the save whole, short of some versions, rather than versions without their save,
+		/// which the next game saved into the slot would take for its own.
+		/// </remarks>
+		public async TaskType DeleteAsync(string slot, CancellationToken cancellation = default)
+		{
+			_versions.Forget(slot);
+
+			var keys = ListPool<string>.Get();
+
+			try
+			{
+				try
+				{
+					await SlotVersionCatalog.CollectKeysAsync(_storage, slot, keys, cancellation);
+				}
+				catch (NotSupportedException)
+				{
+					keys.Add(SlotVersionNames.BuildKey(slot, SlotVersionNames.Previous));
+				}
+
+				foreach (var key in keys)
+					await _storage.DeleteAsync(key, cancellation);
+			}
+			finally
+			{
+				ListPool<string>.Release(keys);
+			}
+
+			await _storage.DeleteAsync(slot, cancellation);
+		}
+
+		#region Versions
+
+		/// <inheritdoc />
+		public async BoolTask WriteKeepingPreviousAsync(string slot, string keepPreviousAs, SaveEnvelope envelope,
+			NativeArray<byte> payload, NativeArray<ShardBlobRange> ranges, CancellationToken cancellation = default)
+		{
+			SlotVersionNames.ThrowIfReservedSlot(slot);
+			SlotVersionNames.ThrowIfInvalid(keepPreviousAs, nameof(keepPreviousAs));
+			await _versions.ThrowIfBackupUnsupportedAsync(_storage, keepPreviousAs, cancellation);
+			PackHeader(envelope, payload, ranges);
+
+			try
+			{
+				return await StorageKeyOperations.WriteKeepingPreviousAsync(_storage, slot, payload,
+					SlotVersionNames.BuildKey(slot, keepPreviousAs), cancellation);
+			}
+			finally
+			{
+				_versions.Forget(slot);
+			}
+		}
+
+		/// <inheritdoc />
+		public SaveLayoutTask ReadVersionAsync(string slot, string version, Allocator allocator, CancellationToken cancellation = default)
+		{
+			SlotVersionNames.ThrowIfInvalid(version);
+
+			return ReadKeyAsync(SlotVersionNames.BuildKey(slot, version), slot, allocator, cancellation);
+		}
+
+		/// <inheritdoc />
+		public IntTask ListVersionsAsync(string slot, IList<SlotVersionInfo> destination, CancellationToken cancellation = default)
+			=> _versions.ListAsync(_storage, slot, destination, cancellation);
+
+		/// <inheritdoc />
+		public async BoolTask CopyVersionAsync(string slot, string from, string to, CancellationToken cancellation = default)
+		{
+			if (from != null)
+				SlotVersionNames.ThrowIfInvalid(from, nameof(from));
+
+			SlotVersionNames.ThrowIfInvalid(to, nameof(to));
+
+			await _versions.ThrowIfBackupUnsupportedAsync(_storage, to, cancellation);
+			var source = from == null ? slot : SlotVersionNames.BuildKey(slot, from);
+
+			try
+			{
+				return await StorageKeyOperations.CopyAsync(_storage, source, SlotVersionNames.BuildKey(slot, to), cancellation);
+			}
+			finally
+			{
+				_versions.Forget(slot);
+			}
+		}
+
+		/// <inheritdoc />
+		public async BoolTask RenameVersionAsync(string slot, string from, string to, CancellationToken cancellation = default)
+		{
+			SlotVersionNames.ThrowIfInvalid(from, nameof(from));
+			SlotVersionNames.ThrowIfInvalid(to, nameof(to));
+
+			await _versions.ThrowIfBackupUnsupportedAsync(_storage, to, cancellation);
+
+			try
+			{
+				return await StorageKeyOperations.MoveAsync(_storage, SlotVersionNames.BuildKey(slot, from),
+					SlotVersionNames.BuildKey(slot, to), cancellation);
+			}
+			finally
+			{
+				_versions.Forget(slot);
+			}
+		}
 
 		/// <inheritdoc />
 		/// <remarks>
-		/// A slot is exactly one key here, so the key <i>is</i> the slot and every key holds an
-		/// envelope — the lengths always match.
+		/// Reads the version and checks its checksum, which covers the whole file here, before anything
+		/// is written: a damaged backup is refused instead of replacing the live save. The version is then
+		/// written as the slot (a keeping write when <paramref name="keepPreviousAs"/> is given; naming the
+		/// restored version there swaps the two).
+		/// </remarks>
+		public async TaskType RestoreVersionAsync(string slot, string version, string keepPreviousAs = null,
+			CancellationToken cancellation = default)
+		{
+			SlotVersionNames.ThrowIfReservedSlot(slot);
+			SlotVersionNames.ThrowIfInvalid(version);
+
+			if (keepPreviousAs != null)
+				SlotVersionNames.ThrowIfInvalid(keepPreviousAs, nameof(keepPreviousAs));
+
+			await _versions.ThrowIfBackupUnsupportedAsync(_storage, keepPreviousAs, cancellation);
+			var key = SlotVersionNames.BuildKey(slot, version);
+			var read = await _storage.TryReadAsync(key, Allocator.Persistent, cancellation);
+
+			if (read.Found == false)
+				throw new InvalidOperationException($"No version '{version}' found for slot '{slot}'.");
+
+			try
+			{
+				EnvelopeCodec.ValidateChecksum(read.Data.AsReadOnlySpan());
+
+				// keepPreviousAs may name the restored version itself: its bytes are already read, so that
+				// swaps the live save and the version.
+				if (keepPreviousAs == null)
+					await _storage.WriteAsync(slot, read.Data, cancellation);
+				else
+					await StorageKeyOperations.WriteKeepingPreviousAsync(_storage, slot, read.Data,
+						SlotVersionNames.BuildKey(slot, keepPreviousAs), cancellation);
+			}
+			finally
+			{
+				read.Dispose();
+				_versions.Forget(slot);
+			}
+		}
+
+		/// <inheritdoc />
+		public async TaskType DeleteVersionAsync(string slot, string version, CancellationToken cancellation = default)
+		{
+			SlotVersionNames.ThrowIfInvalid(version);
+
+			try
+			{
+				await _storage.DeleteAsync(SlotVersionNames.BuildKey(slot, version), cancellation);
+			}
+			finally
+			{
+				_versions.Forget(slot);
+			}
+		}
+
+		#endregion
+
+		/// <inheritdoc />
+		/// <remarks>
+		/// A slot is one key here, so a key is its own slot, except a kept version's
+		/// (<c>slot/&lt;version&gt;</c>), which belongs to the slot before its last <c>'/'</c>. Both answers
+		/// are slices of the caller's string.
 		/// </remarks>
 		public bool TryGetSlot(ReadOnlySpan<char> storageKey, out ReadOnlySpan<char> slot)
 		{
+			if (SlotVersionNames.TryGetVersionKey(storageKey, out slot, out _))
+				return true;
+
 			slot = storageKey;
 
 			return storageKey.IsEmpty == false;
@@ -238,6 +426,7 @@ namespace Saesentsessis.Persistence.Layout
 
 		public void Dispose()
 		{
+			_versions.Clear();
 			_storage?.Dispose();
 		}
 	}

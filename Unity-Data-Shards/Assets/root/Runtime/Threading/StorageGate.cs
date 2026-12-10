@@ -2,15 +2,16 @@
 #define PERSISTENCE_LIFECYCLE_ATTRIBUTES
 #endif
 using System.Threading;
-#if ENABLE_PERSISTENCE_SAFE_CONCURRENCY || UNITY_EDITOR
-using System;
-using System.Collections.Concurrent;
-#endif
 #if UNITY_6000_5_OR_NEWER
 using Unity.Scripting.LifecycleManagement;
 #endif
 #if UNITY_EDITOR && PERSISTENCE_LIFECYCLE_ATTRIBUTES
 using UnityEngine;
+#endif
+#if PERSISTENCE_HAS_UNITASK
+using PairTask = Cysharp.Threading.Tasks.UniTask<Saesentsessis.Persistence.Threading.StorageGatePair>;
+#else
+using PairTask = System.Threading.Tasks.Task<Saesentsessis.Persistence.Threading.StorageGatePair>;
 #endif
 
 namespace Saesentsessis.Persistence.Threading
@@ -31,8 +32,24 @@ namespace Saesentsessis.Persistence.Threading
 	/// They cannot be handed a shared gate either, because in the case that matters there is nothing
 	/// to share. The Save Viewer builds its own storage from a descriptor and has no way to reach a
 	/// running game's <c>SaveManager</c>. So coordination goes through the <b>resource identity</b>
-	/// instead: both sides resolve the same absolute path, look the semaphore up by that string, and
-	/// meet on it without ever holding a reference to each other.
+	/// instead: both sides resolve the same absolute path and meet on the gate it maps to, without
+	/// ever holding a reference to each other.
+	/// </para>
+	/// <para>
+	/// <b>Striped.</b> A resource maps to one of <see cref="StripeCount"/> semaphores by a
+	/// case-insensitive hash of its name, so the number of gates is fixed: nothing is created per
+	/// resource and nothing ever has to be removed. A table with one gate per resource grew for the
+	/// process's life once <c>MultiFileSaveLayout</c> started writing every rewritten shard under a new
+	/// key, and removing entries safely would have needed reference counts with an acquire/remove race.
+	/// Two resources that share a stripe wait for each other: extra waiting, never two operations
+	/// inside one resource. Case folds for the same reason: Windows and macOS treat <c>a.save</c> and
+	/// <c>A.save</c> as one file.
+	/// </para>
+	/// <para>
+	/// Because unrelated resources can share a stripe, a blocking <see cref="StorageGateHold.Enter"/> must
+	/// never run on a thread another holder needs to finish: only on a pool thread, never on WebGL's
+	/// single thread. A critical section takes one gate, or two through <see cref="EnterPair"/>, which
+	/// takes them in stripe order so two pairs can't deadlock.
 	/// </para>
 	/// <para>
 	/// <b>When it is compiled in.</b> Under <c>ENABLE_PERSISTENCE_SAFE_CONCURRENCY</c>, and always in
@@ -48,31 +65,27 @@ namespace Saesentsessis.Persistence.Threading
 	/// </para>
 	/// <para>
 	/// <b>Play mode.</b> The gates are static, so with domain reload disabled they would outlive a
-	/// play session: a gate held by an operation that never finished would block that file for the
-	/// rest of the editor session, and the table would only ever grow. <see cref="Reset"/> drops
-	/// them all when play mode is left (the <c>[OnExitingPlayMode]</c> attribute on Unity 6000.5+,
-	/// <c>playModeStateChanged</c> before; define <c>PERSISTENCE_LEGACY_LIFECYCLE</c> to force the
-	/// older path). That is safe only because a caller releases the gate it was <i>handed</i>
-	/// (<see cref="StorageGateHold"/>), never whatever the table holds under that name by then.
+	/// play session: a gate held by an operation that never finished would block its stripe for the
+	/// rest of the editor session. <see cref="Reset"/> replaces them all when play mode is left (the
+	/// <c>[OnExitingPlayMode]</c> attribute on Unity 6000.5+, <c>playModeStateChanged</c> before;
+	/// define <c>PERSISTENCE_LEGACY_LIFECYCLE</c> to force the older path). That is safe only because a
+	/// caller releases the gate it was <i>handed</i> (<see cref="StorageGateHold"/>), never whatever
+	/// the stripe holds by then.
 	/// </para>
 	/// </remarks>
 #if UNITY_6000_5_OR_NEWER
-	// Gates must survive a switch while operations hold them; they are dropped explicitly when play mode is left.
+	// Gates must survive a switch while operations hold them; they are replaced explicitly when play mode is left.
 	[NoAutoStaticsCleanup]
 #endif
 	// Partial: lifecycle-attribute methods need it (UAC0031).
 	internal static partial class StorageGate
 	{
+		/// <summary>How many gates there are. A power of two.</summary>
+		internal const int StripeCount = 64;
+
 #if ENABLE_PERSISTENCE_SAFE_CONCURRENCY || UNITY_EDITOR
-		/// <summary>
-		/// Case-insensitive on every platform, deliberately. Windows and macOS treat
-		/// <c>a.save</c> and <c>A.save</c> as one file, so an ordinal key would silently fail to
-		/// protect them. On a case-sensitive filesystem this over-locks two genuinely distinct
-		/// files — costing a little contention and no correctness — which is the safe direction to
-		/// be wrong in, and cheaper than a per-platform comparer matrix.
-		/// </summary>
-		private static readonly ConcurrentDictionary<string, SemaphoreSlim> Gates =
-			new(StringComparer.OrdinalIgnoreCase);
+		// Replaced whole by Reset, read once per Get, so a caller sees one consistent set.
+		private static SemaphoreSlim[] _stripes = CreateStripes();
 #endif
 
 		/// <summary>
@@ -88,21 +101,76 @@ namespace Saesentsessis.Persistence.Threading
 		public static StorageGateHold Get(string resource)
 		{
 #if ENABLE_PERSISTENCE_SAFE_CONCURRENCY || UNITY_EDITOR
-			return new StorageGateHold(Gates.GetOrAdd(resource, static _ => new SemaphoreSlim(1, 1)));
+			return new StorageGateHold(Volatile.Read(ref _stripes)[StripeOf(resource)]);
 #else
 			return default;
 #endif
 		}
 
 		/// <summary>
-		/// Forgets every gate. Whoever holds one keeps it and releases it as usual; the next caller
-		/// for the same resource starts on a fresh one.
+		/// Enters the gates of two resources, blocking: once when they share a stripe, otherwise in stripe
+		/// order, so two operations over the same pair (in either order) can't each hold one and wait for
+		/// the other. Pool threads only (see the class remarks). Exit the returned pair.
+		/// </summary>
+		public static StorageGatePair EnterPair(string first, string second)
+		{
+#if ENABLE_PERSISTENCE_SAFE_CONCURRENCY || UNITY_EDITOR
+			OrderPair(first, second, out var a, out var b);
+			a.Enter();
+
+			try
+			{
+				b.Enter();
+			}
+			catch
+			{
+				a.Exit();
+				throw;
+			}
+
+			return new StorageGatePair(a, b);
+#else
+			return default;
+#endif
+		}
+
+		/// <summary><see cref="EnterPair"/> without blocking a thread, for single-threaded WebGL.</summary>
+		public static async PairTask EnterPairAsync(string first, string second, CancellationToken cancellation = default)
+		{
+#if ENABLE_PERSISTENCE_SAFE_CONCURRENCY || UNITY_EDITOR
+			OrderPair(first, second, out var a, out var b);
+			await a.EnterAsync(cancellation);
+
+			try
+			{
+				await b.EnterAsync(cancellation);
+			}
+			catch
+			{
+				a.Exit();
+				throw;
+			}
+
+			return new StorageGatePair(a, b);
+#else
+			await PersistenceTask.CompletedTask;
+			return default;
+#endif
+		}
+
+		/// <summary>The stripe <paramref name="resource"/> maps to: a case-insensitive hash, stable for the process.</summary>
+		internal static int StripeOf(string resource)
+			=> System.StringComparer.OrdinalIgnoreCase.GetHashCode(resource) & (StripeCount - 1);
+
+		/// <summary>
+		/// Replaces every gate. Whoever holds one keeps it and releases it as usual; the next caller for
+		/// any resource starts on a fresh set.
 		/// </summary>
 		/// <remarks>
 		/// <para>
 		/// Not disposed, only dropped: an operation still inside its critical section exits the
 		/// semaphore it was handed, and disposing it underneath would turn that into an
-		/// <see cref="ObjectDisposedException"/>. The collector takes it once the last holder lets go.
+		/// <see cref="System.ObjectDisposedException"/>. The collector takes it once the last holder lets go.
 		/// </para>
 		/// <para>
 		/// The cost is one narrow window: an operation that straddles the reset and a new one on the
@@ -114,9 +182,53 @@ namespace Saesentsessis.Persistence.Threading
 		internal static void Reset()
 		{
 #if ENABLE_PERSISTENCE_SAFE_CONCURRENCY || UNITY_EDITOR
-			Gates.Clear();
+			Volatile.Write(ref _stripes, CreateStripes());
 #endif
 		}
+
+		/// <summary>Whether the gate <paramref name="resource"/> maps to is held now. Test-only.</summary>
+		internal static bool IsHeld(string resource)
+		{
+#if ENABLE_PERSISTENCE_SAFE_CONCURRENCY || UNITY_EDITOR
+			return Volatile.Read(ref _stripes)[StripeOf(resource)].CurrentCount == 0;
+#else
+			return false;
+#endif
+		}
+
+#if ENABLE_PERSISTENCE_SAFE_CONCURRENCY || UNITY_EDITOR
+		private static SemaphoreSlim[] CreateStripes()
+		{
+			var stripes = new SemaphoreSlim[StripeCount];
+
+			for (var i = 0; i < stripes.Length; i++)
+				stripes[i] = new SemaphoreSlim(1, 1);
+
+			return stripes;
+		}
+
+		// Both from one snapshot of the stripes, so a Reset in between can't hand out one old and one new
+		// gate for the same stripe. A shared stripe is entered once: the second hold is empty.
+		private static void OrderPair(string first, string second, out StorageGateHold a, out StorageGateHold b)
+		{
+			var stripes = Volatile.Read(ref _stripes);
+			var i = StripeOf(first);
+			var j = StripeOf(second);
+
+			if (i == j)
+			{
+				a = new StorageGateHold(stripes[i]);
+				b = default;
+				return;
+			}
+
+			if (i > j)
+				(i, j) = (j, i);
+
+			a = new StorageGateHold(stripes[i]);
+			b = new StorageGateHold(stripes[j]);
+		}
+#endif
 
 #if UNITY_EDITOR
 #if PERSISTENCE_LIFECYCLE_ATTRIBUTES
@@ -137,24 +249,5 @@ namespace Saesentsessis.Persistence.Threading
 		}
 #endif // PERSISTENCE_LIFECYCLE_ATTRIBUTES
 #endif // UNITY_EDITOR
-
-		/// <summary>
-		/// Number of resources currently tracked. Test-only: the growth bound is the point of it.
-		/// </summary>
-		/// <remarks>
-		/// Entries are removed only by <see cref="Reset"/>. Within a session the key space is bounded
-		/// by save structure rather than user input — one per slot plus one per shard file — so a
-		/// large multi-file project reaches a few thousand semaphores and stops. Reference-counted
-		/// removal is the usual answer if that ever stops being true, but it carries an
-		/// acquire/remove race not worth taking on until a real project needs it.
-		/// </remarks>
-		internal static int TrackedResources
-		{
-#if ENABLE_PERSISTENCE_SAFE_CONCURRENCY || UNITY_EDITOR
-			get => Gates.Count;
-#else
-			get => 0;
-#endif
-		}
 	}
 }

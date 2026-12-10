@@ -141,6 +141,19 @@ and the [Save Viewer](SaveViewer.md) use it. It is optional: a storage without i
   reads as "no saves exist".
 - Cancellation is best effort.
 
+## Moving keys: IMovableStorage
+
+Implement `IMovableStorage` when your medium can move or copy a value between keys without the bytes passing through
+the game (a rename, a server-side copy). [Slot versions](SlotVersions.md) use it; without it they read the value and
+write it under the new key (`StorageKeyOperations`), which works on every storage.
+
+- **`MoveAsync(source, destination)`** and **`CopyAsync(source, destination)`** replace `destination`, and return
+  false, changing nothing, when `source` holds no value.
+- **`WriteKeepingPreviousAsync(key, data, previousKey)`** writes `data` like `WriteAsync` and moves the value `key`
+  held to `previousKey`. It returns whether there was one; when there wasn't, `previousKey` stays as it was.
+- **Crash safety:** a value is never lost. A move leaves it under one of the two keys; a keeping write leaves `key`
+  with the old value or the new one, as a plain write does.
+
 ## Writing an IStorageTransform
 
 A transform is a reversible step in a [`TransformStorage`](TransformStorage.md) chain: `Apply` on write, `Reverse` on

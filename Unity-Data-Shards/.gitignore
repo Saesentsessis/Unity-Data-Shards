@@ -90,3 +90,10 @@ crashlytics-build.properties
 !/[Aa]ssets/root/Tests/Runtime/Fixtures/SaveFixtureGenerator~/SaveFixtureGenerator.csproj
 /[Aa]ssets/root/Tests/Runtime/Fixtures/SaveFixtureGenerator~/bin/
 /[Aa]ssets/root/Tests/Runtime/Fixtures/SaveFixtureGenerator~/obj/
+!/[Aa]ssets/root/Tests/Runtime/Fixtures/SaveFixtureGeneratorTests~/SaveFixtureGeneratorTests.csproj
+/[Aa]ssets/root/Tests/Runtime/Fixtures/SaveFixtureGeneratorTests~/bin/
+/[Aa]ssets/root/Tests/Runtime/Fixtures/SaveFixtureGeneratorTests~/obj/
+
+# Samples imported from Assets/root/Samples~ by commands/import-samples.ps1 (Samples~ is the source)
+/[Aa]ssets/[Ss]amples/
+/[Aa]ssets/[Ss]amples.meta

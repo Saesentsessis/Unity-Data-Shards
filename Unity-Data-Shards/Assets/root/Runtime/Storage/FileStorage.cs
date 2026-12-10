@@ -33,7 +33,7 @@ namespace Saesentsessis.Persistence.Storage
 	/// <see cref="AsyncReadManager"/> straight into the target unmanaged buffer, so no
 	/// thread-pool thread is blocked on I/O and no managed intermediate exists.
 	/// </summary>
-	public sealed class FileStorage : IStorage, IListableStorage
+	public sealed class FileStorage : IStorage, IListableStorage, IMovableStorage
 	{
 		private const string BackupSuffix = ".bak";
 		private const string DefaultExtension = "save";
@@ -42,13 +42,19 @@ namespace Saesentsessis.Persistence.Storage
 		private readonly string _fileExtension;
 		private readonly IFileOperations _files;
 
-		// Slots are few and hot; resolving key -> full path once per key keeps the
-		// steady-state path allocation-free.
+		// Resolving key -> full path (and the write's .tmp and .bak paths) once per key keeps the
+		// steady-state path allocation-free. Keys don't all live forever: MultiFileSaveLayout writes every
+		// rewritten shard under a new key and deletes the old one, so a delete (and a move's source) drops
+		// its entry, or the cache would grow by a few strings per rewritten shard for the process's life.
 #if ENABLE_PERSISTENCE_SAFE_CONCURRENCY
-		private readonly ConcurrentDictionary<string, string> _pathCache = new();
+		private readonly ConcurrentDictionary<string, FilePaths> _pathCache = new();
 #else
-		private readonly Dictionary<string, string> _pathCache = new();
+		private readonly Dictionary<string, FilePaths> _pathCache = new();
 #endif
+
+		// The listing's name suffixes, built once: "<.extension>" and "<.extension>.bak".
+		private readonly string _suffix;
+		private readonly string _backupSuffix;
 
 		// The tmp/bak/final dance is a multi-step rename over fixed names derived from the key, and
 		// two writers — or a writer and a reader restoring a .bak — interleaving through it can lose
@@ -66,6 +72,8 @@ namespace Saesentsessis.Persistence.Storage
 		{
 			_files = files ?? throw new ArgumentNullException(nameof(files));
 			_fileExtension = ValidateExtension(fileExtension);
+			_suffix = "." + _fileExtension;
+			_backupSuffix = _suffix + BackupSuffix;
 
 			// GetFullPath, not GetPathRoot: the root is the directory saves live in, and it is
 			// normally absolute (persistentDataPath is). GetFullPath also applies the platform's own
@@ -117,6 +125,19 @@ namespace Saesentsessis.Persistence.Storage
 					$"[FileStorage] File extension '{fileExtension}' contains characters that are not " +
 					"valid in a file name on this platform.");
 
+			// The crash-safe write names its files "<key>.<extension>.tmp" and ".bak". With an extension
+			// that itself ends in ".tmp" or ".bak", the key "a.tmp" is stored as "a.tmp.tmp", which is
+			// also the temporary file of a write to "a": one slot's save would overwrite another's, and a
+			// crash would restore one slot's data into the other. Letter case is ignored because the
+			// file systems that would collide them ignore it too.
+			var dotted = "." + trimmed;
+
+			if (dotted.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase)
+				|| dotted.EndsWith(BackupSuffix, StringComparison.OrdinalIgnoreCase))
+				throw new InvalidPathException(
+					$"[FileStorage] File extension '{fileExtension}' ends in '.tmp' or '.bak', the suffixes of this " +
+					"storage's own temporary and backup files, so some keys would share a file. Choose another one.");
+
 			return trimmed;
 		}
 
@@ -127,7 +148,8 @@ namespace Saesentsessis.Persistence.Storage
 			// first, every previously saved slot reads as "not found".
 			await Storage.WebGL.WebGLFileSystem.EnsureMountedAsync(_rootDirectory);
 #endif
-			var path = ResolvePath(key);
+			var paths = ResolvePaths(key);
+			var path = paths.Live;
 
 			// Held across the whole read, not just the .bak restore. The write dance renames the
 			// live file, so a content read overlapping it can have the file move out from under the
@@ -139,8 +161,8 @@ namespace Saesentsessis.Persistence.Storage
 			try
 			{
 				// .bak restore + stat touch the filesystem — keep them off the caller thread.
-				var length = await PersistenceTask.RunOnThreadPool(static state => PrepareRead(state.files, state.path),
-					(files: _files, path), cancellation);
+				var length = await PersistenceTask.RunOnThreadPool(static state => PrepareRead(state.files, state.paths),
+					(files: _files, paths), cancellation);
 
 				if (length <= 0)
 					return StorageReadResult.NotFound;
@@ -198,12 +220,12 @@ namespace Saesentsessis.Persistence.Storage
 			// it is one page reload away from being gone.
 			return WriteWebGLAsync(key, data, cancellation);
 #else
-			var path = ResolvePath(key);
+			var paths = ResolvePaths(key);
 
 			// Zero-copy by contract: the caller guarantees `data` stays valid until this
 			// task completes (see IStorage.WriteAsync remarks), so only the pointer and
 			// length cross the thread hop — no defensive TempJob duplicate.
-			var state = (path, (IntPtr)data.GetUnsafeReadOnlyPtr(), data.Length, _files);
+			var state = (paths, (IntPtr)data.GetUnsafeReadOnlyPtr(), data.Length, _files);
 
 			return PersistenceTask.RunOnThreadPool(static boxed =>
 			{
@@ -211,7 +233,7 @@ namespace Saesentsessis.Persistence.Storage
 
 				// Blocking rather than async: the whole dance is synchronous and already off the
 				// caller thread, so there is nothing to yield to.
-				var gate = StorageGate.Get(p);
+				var gate = StorageGate.Get(p.Live);
 				gate.Enter();
 
 				try
@@ -233,16 +255,17 @@ namespace Saesentsessis.Persistence.Storage
 
 			cancellation.ThrowIfCancellationRequested();
 
-			var path = ResolvePath(key);
+			var paths = ResolvePaths(key);
 
-			// Single-threaded platform: the gate is uncontended, and the write is a memcpy into
-			// MEMFS rather than a disk seek.
-			var gate = StorageGate.Get(path);
-			gate.Enter();
+			// Single-threaded platform: the write is a memcpy into MEMFS rather than a disk seek. Entered
+			// without blocking: a read of another file on the same gate stripe may hold it across an await,
+			// and a blocking wait on the only thread would never let it finish.
+			var gate = StorageGate.Get(paths.Live);
+			await gate.EnterAsync(cancellation);
 
 			try
 			{
-				WriteInPlace(_files, path, data);
+				WriteInPlace(_files, paths, data);
 			}
 			finally
 			{
@@ -253,8 +276,8 @@ namespace Saesentsessis.Persistence.Storage
 		}
 
 		/// <summary>Pointer extraction split out: a raw pointer cannot live across an await.</summary>
-		private static unsafe void WriteInPlace(IFileOperations files, string path, NativeArray<byte> data)
-			=> WriteSync(files, path, (IntPtr)data.GetUnsafeReadOnlyPtr(), data.Length);
+		private static unsafe void WriteInPlace(IFileOperations files, in FilePaths paths, NativeArray<byte> data)
+			=> WriteSync(files, paths, (IntPtr)data.GetUnsafeReadOnlyPtr(), data.Length);
 #endif
 
 		public BoolTask ExistsAsync(string key, CancellationToken cancellation = default)
@@ -264,11 +287,11 @@ namespace Saesentsessis.Persistence.Storage
 			// saved in an earlier visit reads as absent until something else mounts the root.
 			return ExistsWebGLAsync(key, cancellation);
 #else
-			var path = ResolvePath(key);
+			var paths = ResolvePaths(key);
 
 			return PersistenceTask.RunOnThreadPool(
-				static state => state.files.FileExists(state.path) || state.files.FileExists(state.path + BackupSuffix),
-				(files: _files, path),
+				static state => state.files.FileExists(state.paths.Live) || state.files.FileExists(state.paths.Bak),
+				(files: _files, paths),
 				cancellation
 			);
 #endif
@@ -281,8 +304,8 @@ namespace Saesentsessis.Persistence.Storage
 
 			cancellation.ThrowIfCancellationRequested();
 
-			var path = ResolvePath(key);
-			return _files.FileExists(path) || _files.FileExists(path + BackupSuffix);
+			var paths = ResolvePaths(key);
+			return _files.FileExists(paths.Live) || _files.FileExists(paths.Bak);
 		}
 #endif
 
@@ -293,7 +316,8 @@ namespace Saesentsessis.Persistence.Storage
 			// delete that fails: the player sees a slot they removed reappear.
 			return DeleteWebGLAsync(key, cancellation);
 #else
-			var path = ResolvePath(key);
+			var paths = ResolvePaths(key);
+			_pathCache.Remove(key);
 
 			// Takes the same lock as the write: deleting a slot while its tmp/bak dance is mid-flight
 			// is the nastier half of the race, since the delete can remove the .bak the writer is
@@ -301,21 +325,14 @@ namespace Saesentsessis.Persistence.Storage
 			return PersistenceTask.RunOnThreadPool(static state =>
 				{
 					var (files, p) = state;
-					var gate = StorageGate.Get(p);
+					var gate = StorageGate.Get(p.Live);
 					gate.Enter();
 
 					try
 					{
-						// Allocate a temporary string.
-						var extraPath = p + ".bak";
-
-						files.Delete(p);
-						files.Delete(extraPath);
-
-						// Saving one unnecessary string allocation
-						UnsafeStringUtils.Write(extraPath, ".tmp", p.Length);
-
-						files.Delete(extraPath);
+						files.Delete(p.Live);
+						files.Delete(p.Bak);
+						files.Delete(p.Tmp);
 					}
 					catch (DirectoryNotFoundException)
 					{
@@ -327,7 +344,7 @@ namespace Saesentsessis.Persistence.Storage
 						gate.Exit();
 					}
 				},
-				(files: _files, path),
+				(files: _files, paths),
 				cancellation
 			);
 #endif
@@ -340,16 +357,18 @@ namespace Saesentsessis.Persistence.Storage
 
 			cancellation.ThrowIfCancellationRequested();
 
-			var path = ResolvePath(key);
+			var paths = ResolvePaths(key);
+			_pathCache.Remove(key);
 
-			var gate = StorageGate.Get(path);
-			gate.Enter();
+			// Without blocking, as in WriteWebGLAsync.
+			var gate = StorageGate.Get(paths.Live);
+			await gate.EnterAsync(cancellation);
 
 			try
 			{
-				_files.Delete(path);
-				_files.Delete(path + BackupSuffix);
-				_files.Delete(path + ".tmp");
+				_files.Delete(paths.Live);
+				_files.Delete(paths.Bak);
+				_files.Delete(paths.Tmp);
 			}
 			catch (DirectoryNotFoundException)
 			{
@@ -363,6 +382,130 @@ namespace Saesentsessis.Persistence.Storage
 			await Storage.WebGL.WebGLFileSystem.FlushAsync();
 		}
 #endif
+
+		#region Moves
+
+		/// <inheritdoc />
+		/// <remarks>
+		/// A rename: nothing is read or written. The destination is replaced through the same
+		/// <c>.bak</c> step as a write, so a crash part-way leaves the value under one of the two keys,
+		/// and the destination's previous value or nothing under the other.
+		/// </remarks>
+		public BoolTask MoveAsync(string source, string destination, CancellationToken cancellation = default)
+		{
+			var moved = RunOnPairAsync(source, destination, default(PendingWrite),
+				static (files, from, to, _) => MoveSync(files, from, to), cancellation);
+
+			// The paths were resolved before RunOnPairAsync returned; the source key is about to stop existing.
+			_pathCache.Remove(source);
+			return moved;
+		}
+
+		/// <inheritdoc />
+		/// <remarks>
+		/// A file copy into the destination's <c>.tmp</c>, flushed to the disk, then the write's
+		/// replacement steps; the bytes never pass through managed or native memory of this process.
+		/// </remarks>
+		public BoolTask CopyAsync(string source, string destination, CancellationToken cancellation = default)
+			=> RunOnPairAsync(source, destination, default(PendingWrite),
+				static (files, from, to, _) => CopySync(files, from, to), cancellation);
+
+		/// <inheritdoc />
+		/// <remarks>
+		/// <para>
+		/// The crash-safe write with the previous file renamed to <paramref name="previousKey"/> instead of
+		/// being deleted: keeping the previous save costs no extra I/O. Steps: the new bytes go to
+		/// <c>.tmp</c> and are flushed, the previous key's file moves to its <c>.bak</c>, the live file to
+		/// its <c>.bak</c>, <c>.tmp</c> becomes the live file, the live <c>.bak</c> becomes the previous
+		/// key's file, and the previous key's <c>.bak</c> is deleted.
+		/// </para>
+		/// <para>
+		/// A crash at any step leaves the key holding the old save or the new one. The previous key holds
+		/// the save it is being given, or the one it held before, except for a crash between the last
+		/// two moves, which leaves the version it held before.
+		/// </para>
+		/// </remarks>
+		public unsafe BoolTask WriteKeepingPreviousAsync(string key, NativeArray<byte> data, string previousKey,
+			CancellationToken cancellation = default)
+			=> RunOnPairAsync(key, previousKey, new PendingWrite((IntPtr)data.GetUnsafeReadOnlyPtr(), data.Length),
+				static (files, paths, previous, write) => WriteKeepingSync(files, paths, write.Pointer, write.Length, previous),
+				cancellation);
+
+		/// <summary>
+		/// Runs <paramref name="operation"/> with both paths' gates held, off the caller thread (inline on
+		/// WebGL, followed by the IndexedDB sync).
+		/// </summary>
+		private BoolTask RunOnPairAsync(string firstKey, string secondKey, PendingWrite write,
+			Func<IFileOperations, FilePaths, FilePaths, PendingWrite, bool> operation, CancellationToken cancellation)
+		{
+			var first = ResolvePaths(firstKey);
+			var second = ResolvePaths(secondKey);
+
+			// Never gated: caller input. Compared as the file system would compare them.
+			if (string.Equals(first.Live, second.Live, StringComparison.OrdinalIgnoreCase))
+				throw new ArgumentException(
+					$"[FileStorage] '{firstKey}' and '{secondKey}' are the same file ('{first.Live}').");
+
+#if UNITY_WEBGL && !UNITY_EDITOR
+			return RunOnPairWebGLAsync(first, second, write, operation, cancellation);
+#else
+			return PersistenceTask.RunOnThreadPool(static state =>
+			{
+				var gates = StorageGate.EnterPair(state.first.Live, state.second.Live);
+
+				try
+				{
+					return state.operation(state.files, state.first, state.second, state.write);
+				}
+				finally
+				{
+					gates.Exit();
+				}
+			}, (files: _files, first, second, write, operation), cancellation);
+#endif
+		}
+
+#if UNITY_WEBGL && !UNITY_EDITOR
+		private async BoolTask RunOnPairWebGLAsync(FilePaths first, FilePaths second, PendingWrite write,
+			Func<IFileOperations, FilePaths, FilePaths, PendingWrite, bool> operation, CancellationToken cancellation)
+		{
+			await Storage.WebGL.WebGLFileSystem.EnsureMountedAsync(_rootDirectory);
+
+			cancellation.ThrowIfCancellationRequested();
+
+			bool result;
+
+			// Never a blocking entry here: WebGL has one thread, and the holder may need it to finish.
+			var gates = await StorageGate.EnterPairAsync(first.Live, second.Live, cancellation);
+
+			try
+			{
+				result = operation(_files, first, second, write);
+			}
+			finally
+			{
+				gates.Exit();
+			}
+
+			await Storage.WebGL.WebGLFileSystem.FlushAsync();
+			return result;
+		}
+#endif
+
+		/// <summary>A write's bytes across the thread hop: only the pointer and length travel (see <see cref="WriteAsync"/>).</summary>
+		private readonly struct PendingWrite
+		{
+			public readonly IntPtr Pointer;
+			public readonly int Length;
+
+			public PendingWrite(IntPtr pointer, int length)
+			{
+				Pointer = pointer;
+				Length = length;
+			}
+		}
+
+		#endregion
 
 		private static async ReadStatusTask AwaitCompletion(ReadHandle handle)
 		{
@@ -382,14 +525,12 @@ namespace Saesentsessis.Persistence.Storage
 		/// here: <see cref="SemaphoreSlim"/> is not reentrant, so acquiring at both levels would
 		/// deadlock. Never call this without the gate held for <paramref name="path"/>.
 		/// </remarks>
-		private static long PrepareRead(IFileOperations files, string path)
+		private static long PrepareRead(IFileOperations files, in FilePaths paths)
 		{
-			var bakPath = path + BackupSuffix;
+			if (files.FileExists(paths.Live) == false && files.FileExists(paths.Bak))
+				files.Move(paths.Bak, paths.Live);
 
-			if (files.FileExists(path) == false && files.FileExists(bakPath))
-				files.Move(bakPath, path);
-
-			return files.FileLength(path);
+			return files.FileLength(paths.Live);
 		}
 
 		// Unsafe code is not allowed inside async methods; the read is issued here and
@@ -435,18 +576,21 @@ namespace Saesentsessis.Persistence.Storage
 		/// leaves either the old or the new file readable (<see cref="PrepareRead"/> restores a
 		/// <c>.bak</c> when the live file is missing).
 		/// </summary>
-		private static unsafe void WriteSync(IFileOperations files, string path, IntPtr dataPtr, int length)
+		private static unsafe void WriteSync(IFileOperations files, in FilePaths paths, IntPtr dataPtr, int length)
 		{
-			var directory = Path.GetDirectoryName(path);
+			EnsureDirectoryOf(files, paths.Live);
 
-			if (files.DirectoryExists(directory) == false)
-				files.CreateDirectory(directory!);
+			files.WriteAndFlush(paths.Tmp, new ReadOnlySpan<byte>((byte*)dataPtr, length));
+			Replace(files, paths.Live, paths.Tmp, paths.Bak);
+		}
 
-			var tmpPath = path + ".tmp";
-			var bakPath = path + BackupSuffix;
-
-			files.WriteAndFlush(tmpPath, new ReadOnlySpan<byte>((byte*)dataPtr, length));
-
+		/// <summary>
+		/// Makes <paramref name="incoming"/>, a complete file, the file at <paramref name="path"/>: the live
+		/// file moves to <c>.bak</c>, <paramref name="incoming"/> takes its place, and <c>.bak</c> is
+		/// deleted. A crash in between leaves <c>.bak</c>, which every reader restores.
+		/// </summary>
+		private static void Replace(IFileOperations files, string path, string incoming, string bakPath)
+		{
 			// Delete first: a stale .bak left behind by a crash between the two moves
 			// must not brick the slot forever (File.Move throws if dest exists, and
 			// the overwrite overload is not part of .NET Standard 2.1).
@@ -456,8 +600,91 @@ namespace Saesentsessis.Persistence.Storage
 				files.Move(path, bakPath);
 			}
 
-			files.Move(tmpPath, path);
+			files.Move(incoming, path);
 			files.Delete(bakPath);
+		}
+
+		/// <summary>
+		/// Whether <paramref name="path"/> holds a file, restoring its <c>.bak</c> first when a crash left
+		/// only that (what <see cref="PrepareRead"/> does for a read). An operation that moves a file
+		/// must see the file a reader would.
+		/// </summary>
+		private static bool Settle(IFileOperations files, in FilePaths paths)
+		{
+			if (files.FileExists(paths.Live))
+				return true;
+
+			if (files.FileExists(paths.Bak) == false)
+				return false;
+
+			files.Move(paths.Bak, paths.Live);
+			return true;
+		}
+
+		private static void EnsureDirectoryOf(IFileOperations files, string path)
+		{
+			var directory = Path.GetDirectoryName(path);
+
+			if (files.DirectoryExists(directory) == false)
+				files.CreateDirectory(directory!);
+		}
+
+		private static bool MoveSync(IFileOperations files, FilePaths source, FilePaths destination)
+		{
+			if (Settle(files, source) == false)
+				return false;
+
+			EnsureDirectoryOf(files, destination.Live);
+			Replace(files, destination.Live, source.Live, destination.Bak);
+
+			// A .bak without its live file lists and reads as a save, so a stale one must not outlive
+			// the file it belonged to.
+			files.Delete(source.Bak);
+			return true;
+		}
+
+		private static bool CopySync(IFileOperations files, FilePaths source, FilePaths destination)
+		{
+			if (Settle(files, source) == false)
+				return false;
+
+			EnsureDirectoryOf(files, destination.Live);
+
+			files.CopyAndFlush(source.Live, destination.Tmp);
+			Replace(files, destination.Live, destination.Tmp, destination.Bak);
+			return true;
+		}
+
+		/// <summary>The write behind <see cref="WriteKeepingPreviousAsync"/>; its remarks list the steps.</summary>
+		private static unsafe bool WriteKeepingSync(IFileOperations files, FilePaths paths, IntPtr dataPtr, int length,
+			FilePaths previous)
+		{
+			EnsureDirectoryOf(files, paths.Live);
+			files.WriteAndFlush(paths.Tmp, new ReadOnlySpan<byte>((byte*)dataPtr, length));
+
+			if (Settle(files, paths) == false)
+			{
+				// Nothing to keep: a first write, and the previous key stays as it was.
+				files.Move(paths.Tmp, paths.Live);
+				return false;
+			}
+
+			EnsureDirectoryOf(files, previous.Live);
+
+			// The version being replaced steps aside first, so every crash below leaves each of the two
+			// keys with a file or a .bak to restore.
+			if (files.FileExists(previous.Live))
+			{
+				files.Delete(previous.Bak);
+				files.Move(previous.Live, previous.Bak);
+			}
+
+			files.Delete(paths.Bak);
+			files.Move(paths.Live, paths.Bak);
+			files.Move(paths.Tmp, paths.Live);
+			files.Move(paths.Bak, previous.Live);
+			files.Delete(previous.Bak);
+			return true;
 		}
 
 		#region Enumeration
@@ -476,8 +703,8 @@ namespace Saesentsessis.Persistence.Storage
 			// this backend. `destination` is appended to from that thread; the caller is awaiting and
 			// must not touch the list until it completes, which is the same contract as WriteAsync's.
 			return PersistenceTask.RunOnThreadPool(
-				static state => Enumerate(state._rootDirectory, state._fileExtension, state.destination),
-				(_rootDirectory, _fileExtension, destination),
+				static state => Enumerate(state._rootDirectory, state._suffix, state._backupSuffix, state.destination),
+				(_rootDirectory, _suffix, _backupSuffix, destination),
 				cancellation);
 #endif
 		}
@@ -489,11 +716,11 @@ namespace Saesentsessis.Persistence.Storage
 
 			cancellation.ThrowIfCancellationRequested();
 
-			return Enumerate(_rootDirectory, _fileExtension, destination);
+			return Enumerate(_rootDirectory, _suffix, _backupSuffix, destination);
 		}
 #endif
 
-		private static int Enumerate(string rootDirectory, string fileExtension, IList<StorageKeyInfo> destination)
+		private static int Enumerate(string rootDirectory, string suffix, string backupSuffix, IList<StorageKeyInfo> destination)
 		{
 			var directory = new DirectoryInfo(rootDirectory);
 
@@ -501,8 +728,6 @@ namespace Saesentsessis.Persistence.Storage
 			if (directory.Exists == false)
 				return 0;
 
-			var suffix = "." + fileExtension;
-			var backupSuffix = suffix + BackupSuffix;
 			var added = 0;
 
 			// EnumerateFiles yields FileInfo, so Length and LastWriteTimeUtc come from the walk
@@ -579,7 +804,7 @@ namespace Saesentsessis.Persistence.Storage
 
 		#endregion
 
-		private string ResolvePath(string key)
+		private FilePaths ResolvePaths(string key)
 		{
 			// Dictionary throws System.ArgumentNullException on null/empty string.
 			if (string.IsNullOrEmpty(key))
@@ -588,9 +813,10 @@ namespace Saesentsessis.Persistence.Storage
 			if (_pathCache.TryGetValue(key, out var cached))
 				return cached;
 			
-			var path = BuildPath(key);
-			_pathCache[key] = path;
-			return path;
+			var live = BuildPath(key);
+			var paths = new FilePaths(live, live + ".tmp", live + BackupSuffix);
+			_pathCache[key] = paths;
+			return paths;
 		}
 
 		// Runs once per key ever (see _pathCache) — plain concat is the right tool.
@@ -646,6 +872,27 @@ namespace Saesentsessis.Persistence.Storage
 					$"Key '{key}' resolves to the directory '{fullPath}' rather than to a file.");
 
 			return fullPath;
+		}
+
+		/// <summary>Keys whose paths are cached. Test-only: proves deleted keys don't stay.</summary>
+		internal int CachedPathCount => _pathCache.Count;
+
+		/// <summary>
+		/// A key's file and the two the crash-safe write uses next to it, resolved and cached together so
+		/// no read, write, existence check or delete builds a path string.
+		/// </summary>
+		private readonly struct FilePaths
+		{
+			public readonly string Live;
+			public readonly string Tmp;
+			public readonly string Bak;
+
+			public FilePaths(string live, string tmp, string bak)
+			{
+				Live = live;
+				Tmp = tmp;
+				Bak = bak;
+			}
 		}
 
 		/// <remarks>

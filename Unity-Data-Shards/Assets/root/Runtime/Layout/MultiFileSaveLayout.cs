@@ -1,18 +1,26 @@
 using System;
 using System.Buffers.Binary;
+#if ENABLE_PERSISTENCE_SAFE_CONCURRENCY
+using System.Collections.Concurrent;
+#endif
 using System.Collections.Generic;
 using System.Threading;
 #if PERSISTENCE_HAS_UNITASK
 using TaskType = Cysharp.Threading.Tasks.UniTask;
 using BoolTask = Cysharp.Threading.Tasks.UniTask<bool>;
+using IntTask = Cysharp.Threading.Tasks.UniTask<int>;
 using SaveLayoutTask = Cysharp.Threading.Tasks.UniTask<Saesentsessis.Persistence.Layout.SaveLayoutResult>;
+using EnvelopeFilesTask = Cysharp.Threading.Tasks.UniTask<Saesentsessis.Persistence.Layout.MultiFileSaveLayout.ShardFile[]>;
 #else
 using TaskType = System.Threading.Tasks.Task;
 using BoolTask = System.Threading.Tasks.Task<bool>;
+using IntTask = System.Threading.Tasks.Task<int>;
 using SaveLayoutTask = System.Threading.Tasks.Task<Saesentsessis.Persistence.Layout.SaveLayoutResult>;
+using EnvelopeFilesTask = System.Threading.Tasks.Task<Saesentsessis.Persistence.Layout.MultiFileSaveLayout.ShardFile[]>;
 #endif
 using Saesentsessis.Persistence.Buffers;
 using Saesentsessis.Persistence.Core;
+using Saesentsessis.Persistence.Storage;
 using Saesentsessis.Persistence.Utils;
 using Unity.Collections;
 using UnityEngine.Pool;
@@ -45,21 +53,30 @@ namespace Saesentsessis.Persistence.Layout
 	/// files for each shard it rewrote.
 	/// </para>
 	/// <para>
+	/// <b>Kept versions</b> (<see cref="IVersionedSaveLayout"/>) are envelopes under
+	/// <c>slot/&lt;version&gt;</c> that share the shard files: keeping, copying, renaming or restoring a
+	/// version moves or copies one envelope, never a shard file, and a version costs only the shards that
+	/// changed after it. A shard file is deleted once no envelope, live or kept, names it, and a new
+	/// generation never reuses one a version still names. A slot's versions are found by listing the
+	/// storage once per slot per instance; over a storage that can't list, only <c>old</c> is found
+	/// that way, and versions made by this instance are known anyway.
+	/// </para>
+	/// <para>
 	/// A slot this instance has neither read nor written is looked up once, on its first save: the
 	/// previous envelope is read before the new one is written, so overwriting a slot without loading
 	/// it (a new game into an old slot) still removes the old game's files.
 	/// </para>
 	/// <para>
 	/// Slot names may contain <c>'/'</c>, but the last segment of a slot name may not look like a
-	/// shard file's (32 hex characters, optionally followed by <c>-</c> and 8 more): such a slot could
-	/// not be told apart from another slot's shard file.
+	/// shard file's (32 hex characters, optionally followed by <c>-</c> and 8 more) or a version's
+	/// (<see cref="SlotVersionNames"/>): such a slot could not be told apart from another slot's files.
 	/// </para>
 	/// <para>
 	/// The membership this layout last saw on disk per slot also answers <see cref="GetPersistedIds"/>:
 	/// a shard removed and later restored has no file left, and nothing about the shard itself says so.
 	/// </para>
 	/// </remarks>
-	public sealed class MultiFileSaveLayout : ISaveLayout, IIncrementalSaveLayout, ISlotKeyMapper
+	public sealed class MultiFileSaveLayout : ISaveLayout, IIncrementalSaveLayout, ISlotKeyMapper, IVersionedSaveLayout
 	{
 		private const int HashPrefixSize = 8;
 
@@ -70,9 +87,17 @@ namespace Saesentsessis.Persistence.Layout
 		private readonly IStorage _storage;
 
 		// What this layout last saw on disk per slot (from a read or a write): which shards, at which
-		// generation. Lets a save know each shard's next generation and the files a commit replaces
-		// without reading the previous envelope again.
+		// generation, and which versions name which files. Lets a save know each shard's next generation
+		// and the files a commit replaces without reading the previous envelope again. Operations on
+		// different slots run concurrently, so under safe concurrency the table is a concurrent one; a
+		// slot's own state is only touched by that slot's operation (one at a time per slot).
+#if ENABLE_PERSISTENCE_SAFE_CONCURRENCY
+		private readonly ConcurrentDictionary<string, SlotState> _slots = new();
+#else
 		private readonly Dictionary<string, SlotState> _slots = new();
+#endif
+
+		private readonly SlotVersionCatalog _catalog = new();
 
 		public MultiFileSaveLayout(IStorage storage)
 		{
@@ -91,6 +116,14 @@ namespace Saesentsessis.Persistence.Layout
 		public int BlobReservation => HashPrefixSize;
 
 		/// <inheritdoc />
+		/// <remarks>Also refuses slot names whose last segment looks like a shard file's.</remarks>
+		public void ValidateSlot(string slot)
+		{
+			ThrowIfSlotLooksLikeShardKey(slot);
+			SlotVersionNames.ThrowIfReservedSlot(slot);
+		}
+
+		/// <inheritdoc />
 		/// <remarks>
 		/// Fills in <see cref="ShardRecord.Generation"/> of every record of <paramref name="envelope"/>
 		/// (its record array is shared with the caller): rewritten shards get their previous generation
@@ -99,20 +132,45 @@ namespace Saesentsessis.Persistence.Layout
 		public async TaskType WriteAsync(string slot, SaveEnvelope envelope, NativeArray<byte> payload,
 			NativeArray<ShardBlobRange> ranges, CancellationToken cancellation = default)
 		{
-			ThrowIfSlotLooksLikeShardKey(slot);
+			ValidateSlot(slot);
+			await WriteCoreAsync(slot, null, envelope, payload, ranges, cancellation);
+		}
 
+		/// <inheritdoc />
+		/// <remarks>
+		/// The previous envelope becomes the version, and the shard files it names stay for as long as the
+		/// version does.
+		/// </remarks>
+		public BoolTask WriteKeepingPreviousAsync(string slot, string keepPreviousAs, SaveEnvelope envelope,
+			NativeArray<byte> payload, NativeArray<ShardBlobRange> ranges, CancellationToken cancellation = default)
+		{
+			ValidateSlot(slot);
+			SlotVersionNames.ThrowIfInvalid(keepPreviousAs, nameof(keepPreviousAs));
+
+			return WriteCoreAsync(slot, keepPreviousAs, envelope, payload, ranges, cancellation);
+		}
+
+		private async BoolTask WriteCoreAsync(string slot, string keepPreviousAs, SaveEnvelope envelope,
+			NativeArray<byte> payload, NativeArray<ShardBlobRange> ranges, CancellationToken cancellation)
+		{
 			// A slot this instance has never seen may already hold files, from an earlier session or
-			// another build. Reading its envelope once tells this save which generations are live and
-			// which files the commit replaces.
-			if (_slots.ContainsKey(slot) == false)
-				await LearnMembershipAsync(slot, cancellation);
+			// another build. Reading its envelope and versions once tells this save which generations are
+			// live, which are taken, and which files the commit replaces.
+			await _catalog.ThrowIfBackupUnsupportedAsync(_storage, keepPreviousAs, cancellation);
+			await PrepareAsync(slot, cancellation);
+			var state = _slots[slot];
 
 			var written = DictionaryPool<SerializableGuid, uint>.Get();
 			var replaced = ListPool<ShardFile>.Get();
+			var committed = false;
 
 			try
 			{
-				PlanGenerations(slot, envelope, ranges, written, replaced);
+				PlanGenerations(slot, state, envelope, ranges, written, replaced);
+
+				// What a kept version will name: the files of the envelope being replaced.
+				var previousLive = keepPreviousAs != null && state.HasLive ? state.LiveFiles() : null;
+				var kept = false;
 
 				// The envelope is the only thing this layout materialises; every shard file is a view
 				// into the arena the shards were serialized into.
@@ -120,7 +178,8 @@ namespace Saesentsessis.Persistence.Layout
 
 				try
 				{
-					// New keys only: nothing the previous envelope names is touched before the commit.
+					// New keys only: nothing the previous envelope (or a version) names is touched before
+					// the commit.
 					foreach (var range in ranges)
 					{
 						var file = FrameShardFile(payload, range);
@@ -128,7 +187,12 @@ namespace Saesentsessis.Persistence.Layout
 					}
 
 					EncodeEnvelope(envelope, envelopeBuffer);
-					await _storage.WriteAsync(slot, envelopeBuffer.AsArray(), cancellation);
+
+					if (keepPreviousAs == null)
+						await _storage.WriteAsync(slot, envelopeBuffer.AsArray(), cancellation);
+					else
+						kept = await StorageKeyOperations.WriteKeepingPreviousAsync(_storage, slot, envelopeBuffer.AsArray(),
+							SlotVersionNames.BuildKey(slot, keepPreviousAs), cancellation);
 				}
 				finally
 				{
@@ -137,18 +201,31 @@ namespace Saesentsessis.Persistence.Layout
 
 				// Committed. Remembered before the clean-up: a failing delete must not leave this layout
 				// believing the previous generations are still live.
-				var state = RememberMembership(slot, envelope);
+				committed = true;
+				RememberMembership(slot, envelope);
+
+				if (kept)
+				{
+					_catalog.Forget(slot);
+					ReplaceVersion(state, keepPreviousAs, previousLive ?? Array.Empty<ShardFile>(), replaced);
+				}
 
 				// Strictly after the commit: a crash here leaves stray files, which the sweep removes;
-				// deleting first would leave a committed envelope over missing files.
-				foreach (var file in replaced)
-					await _storage.DeleteAsync(BuildShardKey(slot, file.Id, file.Generation), cancellation);
+				// deleting first would leave a committed envelope over missing files. Neither throws: the
+				// save is done whatever the clean-up meets.
+				await DeleteUnreferencedAsync(slot, state, replaced);
 
 				if (state.IsSwept == false)
-				{
-					await SweepAsync(slot, envelope, cancellation);
-					state.IsSwept = true;
-				}
+					await SweepAsync(slot, state);
+
+				return kept;
+			}
+			catch when (committed == false)
+			{
+				// A keeping write may have stopped after copying the previous envelope into the version
+				// (StorageKeyOperations' fallback copies first): what the version names is unknown now.
+				ForgetVersions(slot, state);
+				throw;
 			}
 			finally
 			{
@@ -157,12 +234,19 @@ namespace Saesentsessis.Persistence.Layout
 			}
 		}
 
-		public async SaveLayoutTask ReadAsync(string slot, Allocator allocator, CancellationToken cancellation = default)
+		public SaveLayoutTask ReadAsync(string slot, Allocator allocator, CancellationToken cancellation = default)
+			=> ReadEnvelopeKeyAsync(slot, slot, allocator, true, cancellation);
+
+		/// <summary>Reads the envelope at <paramref name="envelopeKey"/> and the shard files it names.</summary>
+		private async SaveLayoutTask ReadEnvelopeKeyAsync(string envelopeKey, string slot, Allocator allocator,
+			bool isLive, CancellationToken cancellation)
 		{
-			var envelopeRead = await _storage.TryReadAsync(slot, Allocator.Persistent, cancellation);
+			var envelopeRead = await _storage.TryReadAsync(envelopeKey, Allocator.Persistent, cancellation);
 
 			if (!envelopeRead.Found)
-				throw new InvalidOperationException($"No save found for slot '{slot}'.");
+				throw new InvalidOperationException(isLive
+					? $"No save found for slot '{slot}'."
+					: $"No version '{envelopeKey[(slot.Length + 1)..]}' found for slot '{slot}'.");
 
 			SaveEnvelope envelope;
 
@@ -192,7 +276,7 @@ namespace Saesentsessis.Persistence.Layout
 					var read = await _storage.TryReadAsync(key, Allocator.Persistent, cancellation);
 
 					if (!read.Found)
-						throw new SaveCorruptedException($"Shard file missing for record {i} ({record.Id}, '{key}') in slot '{slot}'.",
+						throw new SaveCorruptedException($"Shard file missing for record {i} ({record.Id}, '{key}') in '{envelopeKey}'.",
 							SaveCorruptedExceptionReason.MissingFile);
 
 					files[i] = read.Data;
@@ -212,7 +296,8 @@ namespace Saesentsessis.Persistence.Layout
 
 				// A read establishes what is on disk just as well as a write does, and it is what
 				// makes the common load -> remove a shard -> save sequence self-cleaning.
-				RememberMembership(slot, envelope);
+				if (isLive)
+					RememberMembership(slot, envelope);
 
 				return result;
 			}
@@ -228,54 +313,328 @@ namespace Saesentsessis.Persistence.Layout
 			=> _storage.ExistsAsync(slot, cancellation);
 
 		/// <remarks>
-		/// The envelope goes first: it is the commit point, and while it exists every file it names must
-		/// too. A crash after it leaves the slot deleted plus stray shard files, which the next delete or
-		/// the listing sweep removes; deleting shard files first left a crash with an envelope over missing
-		/// files, a slot that failed to load as corrupted.
+		/// <para>
+		/// The order keeps a crash harmless. The slot's versions go first: a crash then leaves the save whole,
+		/// short of some backups. The envelope, the commit point, goes next, so while it exists every file it
+		/// names does too. The shard files go last; a crash before them leaves stray files, which the next
+		/// delete or the listing sweep removes. Versions that outlived their slot would be taken for the next
+		/// game's backups.
+		/// </para>
+		/// <para>
+		/// Over a storage that can list, every version and shard file of the slot goes, of any generation, so
+		/// files a corrupted or missing envelope can't name go too. Otherwise the files the envelope,
+		/// <c>old</c> and the versions this instance knows name.
+		/// </para>
 		/// </remarks>
 		public async TaskType DeleteAsync(string slot, CancellationToken cancellation = default)
 		{
 			// Read before deleting: a storage that can't list only knows the shard files through it.
-			var envelopeRead = await _storage.TryReadAsync(slot, Allocator.Persistent, cancellation);
-			var envelope = default(SaveEnvelope);
-			var envelopeReadable = false;
-
-			if (envelopeRead.Found)
-			{
-				try
-				{
-					envelope = DecodeEnvelope(envelopeRead.Data);
-					envelopeReadable = true;
-				}
-				catch (SaveCorruptedException)
-				{
-					// Best effort: a corrupted envelope can't enumerate its shard files,
-					// but the slot itself must still be deletable.
-				}
-				finally
-				{
-					envelopeRead.Dispose();
-				}
-
-				await _storage.DeleteAsync(slot, cancellation);
-			}
+			var liveFiles = await TryReadEnvelopeFilesAsync(slot, cancellation);
 
 			// Nothing of this slot is loadable any more; a stale membership would make the next save
 			// try to delete files that are already gone.
-			_slots.Remove(slot);
+			_slots.Remove(slot, out var state);
+			_catalog.Forget(slot);
 
-			// A storage that can list removes every shard file of the slot, whatever the envelope said:
-			// files an earlier envelope named, files a crashed save or delete left, and all of them when
-			// the envelope was unreadable or already gone.
-			var swept = await DeleteListedShardFilesAsync(slot, null, cancellation);
+			var keys = ListPool<StorageKeyInfo>.Get();
 
-			if (envelopeReadable && swept == false)
-				for (var i = 0; i < envelope.RecordCount; i++)
+			try
+			{
+				if (await TryListAsync(keys, cancellation))
 				{
-					var record = envelope.Records[i];
-					await _storage.DeleteAsync(BuildShardKey(slot, record.Id, record.Generation), cancellation);
+					foreach (var info in keys)
+						if (SlotVersionCatalog.IsVersionKeyOf(info.Key, slot))
+							await _storage.DeleteAsync(info.Key, cancellation);
+
+					await _storage.DeleteAsync(slot, cancellation);
+
+					foreach (var info in keys)
+						if (IsShardKeyOf(info.Key, slot))
+							await _storage.DeleteAsync(info.Key, cancellation);
+
+					return;
 				}
+			}
+			finally
+			{
+				ListPool<StorageKeyInfo>.Release(keys);
+			}
+
+			var files = HashSetPool<ShardFile>.Get();
+			var versions = HashSetPool<string>.Get();
+
+			try
+			{
+				AddAll(files, liveFiles);
+				versions.Add(SlotVersionNames.Previous);
+
+				if (state?.Versions != null)
+					foreach (var pair in state.Versions)
+					{
+						versions.Add(pair.Key);
+						AddAll(files, pair.Value);
+					}
+
+				foreach (var version in versions)
+				{
+					var key = SlotVersionNames.BuildKey(slot, version);
+
+					// Versions this instance doesn't know are read for their files, then deleted.
+					if (state?.Versions == null || state.Versions.ContainsKey(version) == false)
+						AddAll(files, await TryReadEnvelopeFilesAsync(key, cancellation));
+
+					await _storage.DeleteAsync(key, cancellation);
+				}
+
+				await _storage.DeleteAsync(slot, cancellation);
+
+				foreach (var file in files)
+					await _storage.DeleteAsync(BuildShardKey(slot, file.Id, file.Generation), cancellation);
+			}
+			finally
+			{
+				HashSetPool<ShardFile>.Release(files);
+				HashSetPool<string>.Release(versions);
+			}
 		}
+
+		#region Versions
+
+		/// <inheritdoc />
+		public SaveLayoutTask ReadVersionAsync(string slot, string version, Allocator allocator, CancellationToken cancellation = default)
+		{
+			SlotVersionNames.ThrowIfInvalid(version);
+
+			return ReadEnvelopeKeyAsync(SlotVersionNames.BuildKey(slot, version), slot, allocator, false, cancellation);
+		}
+
+		/// <inheritdoc />
+		/// <remarks>Sizes are the envelopes'; the shard files are shared.</remarks>
+		public IntTask ListVersionsAsync(string slot, IList<SlotVersionInfo> destination, CancellationToken cancellation = default)
+			=> _catalog.ListAsync(_storage, slot, destination, cancellation);
+
+		/// <inheritdoc />
+		/// <remarks>Copies one envelope; the copy shares the shard files.</remarks>
+		public async BoolTask CopyVersionAsync(string slot, string from, string to, CancellationToken cancellation = default)
+		{
+			if (from != null)
+				SlotVersionNames.ThrowIfInvalid(from, nameof(from));
+
+			SlotVersionNames.ThrowIfInvalid(to, nameof(to));
+
+			await _catalog.ThrowIfBackupUnsupportedAsync(_storage, to, cancellation);
+			await PrepareAsync(slot, cancellation);
+			var state = _slots[slot];
+			var source = from == null ? slot : SlotVersionNames.BuildKey(slot, from);
+			ShardFile[] files;
+
+			try
+			{
+				files = from == null
+					? state.LiveFiles()
+					: await KnownOrReadVersionFilesAsync(slot, state, from, cancellation);
+
+				if (await StorageKeyOperations.CopyAsync(_storage, source, SlotVersionNames.BuildKey(slot, to), cancellation) == false)
+					return false;
+			}
+			catch
+			{
+				ForgetVersions(slot, state);
+				throw;
+			}
+
+			_catalog.Forget(slot);
+			await ReplaceVersionAndCollectAsync(slot, state, to, files);
+			return true;
+		}
+
+		/// <inheritdoc />
+		/// <remarks>Moves one envelope; no shard file is touched.</remarks>
+		public async BoolTask RenameVersionAsync(string slot, string from, string to, CancellationToken cancellation = default)
+		{
+			SlotVersionNames.ThrowIfInvalid(from, nameof(from));
+			SlotVersionNames.ThrowIfInvalid(to, nameof(to));
+
+			await _catalog.ThrowIfBackupUnsupportedAsync(_storage, to, cancellation);
+			await PrepareAsync(slot, cancellation);
+			var state = _slots[slot];
+			ShardFile[] files;
+
+			try
+			{
+				files = await KnownOrReadVersionFilesAsync(slot, state, from, cancellation);
+
+				if (await StorageKeyOperations.MoveAsync(_storage, SlotVersionNames.BuildKey(slot, from),
+						SlotVersionNames.BuildKey(slot, to), cancellation) == false)
+					return false;
+			}
+			catch
+			{
+				// The fallback move writes the destination before deleting the source: either may hold it.
+				ForgetVersions(slot, state);
+				throw;
+			}
+
+			_catalog.Forget(slot);
+			state.Versions.Remove(from);
+
+			await ReplaceVersionAndCollectAsync(slot, state, to, files);
+			return true;
+		}
+
+		/// <inheritdoc />
+		/// <remarks>
+		/// <para>
+		/// The version is read whole first, every shard file and its checksum included: a damaged or
+		/// incomplete version is refused before anything changes. Then its envelope becomes the live one
+		/// (a keeping write when <paramref name="keepPreviousAs"/> is given; naming the restored version
+		/// there swaps the two). No shard file is copied.
+		/// </para>
+		/// <para>
+		/// Until the slot is loaded again, <see cref="GetPersistedIds"/> reports nothing for it, so a save
+		/// from shards loaded before the restore writes every shard instead of mixing them with the
+		/// restored files.
+		/// </para>
+		/// </remarks>
+		public async TaskType RestoreVersionAsync(string slot, string version, string keepPreviousAs = null,
+			CancellationToken cancellation = default)
+		{
+			ValidateSlot(slot);
+			SlotVersionNames.ThrowIfInvalid(version);
+
+			if (keepPreviousAs != null)
+				SlotVersionNames.ThrowIfInvalid(keepPreviousAs, nameof(keepPreviousAs));
+
+			await _catalog.ThrowIfBackupUnsupportedAsync(_storage, keepPreviousAs, cancellation);
+			await PrepareAsync(slot, cancellation);
+			var state = _slots[slot];
+
+			using var restored = await ReadEnvelopeKeyAsync(SlotVersionNames.BuildKey(slot, version), slot,
+				Allocator.Persistent, false, cancellation);
+
+			var envelopeBuffer = new NativeListBufferWriter(EnvelopeCodec.MaxEncodedSize(restored.Envelope), Allocator.Persistent);
+			var previousLive = state.HasLive ? state.LiveFiles() : null;
+			var replaced = ListPool<ShardFile>.Get();
+			var kept = false;
+
+			try
+			{
+				EncodeEnvelope(restored.Envelope, envelopeBuffer);
+
+				try
+				{
+					if (keepPreviousAs == null)
+						await _storage.WriteAsync(slot, envelopeBuffer.AsArray(), cancellation);
+					else
+						kept = await StorageKeyOperations.WriteKeepingPreviousAsync(_storage, slot, envelopeBuffer.AsArray(),
+							SlotVersionNames.BuildKey(slot, keepPreviousAs), cancellation);
+				}
+				catch
+				{
+					ForgetVersions(slot, state);
+					throw;
+				}
+
+				RememberMembership(slot, restored.Envelope);
+				state.ReportsNothing = true;
+				_catalog.Forget(slot);
+
+				if (kept)
+					ReplaceVersion(state, keepPreviousAs, previousLive ?? Array.Empty<ShardFile>(), replaced);
+				else
+					AddAll(replaced, previousLive);
+
+				await DeleteUnreferencedAsync(slot, state, replaced);
+			}
+			finally
+			{
+				envelopeBuffer.Dispose();
+				ListPool<ShardFile>.Release(replaced);
+			}
+		}
+
+		/// <inheritdoc />
+		/// <remarks>Deletes the version's envelope, then the shard files no other envelope names.</remarks>
+		public async TaskType DeleteVersionAsync(string slot, string version, CancellationToken cancellation = default)
+		{
+			SlotVersionNames.ThrowIfInvalid(version);
+
+			await PrepareAsync(slot, cancellation);
+			var state = _slots[slot];
+			var key = SlotVersionNames.BuildKey(slot, version);
+
+			// A version this instance doesn't know (over a storage that can't list) is read for its files
+			// first, or they would stay behind with nothing naming them.
+			var files = state.Versions.TryGetValue(version, out var known)
+				? known
+				: await TryReadEnvelopeFilesAsync(key, cancellation);
+
+			await _storage.DeleteAsync(key, cancellation);
+			_catalog.Forget(slot);
+			state.Versions.Remove(version);
+
+			if (files == null || files.Length == 0)
+				return;
+
+			var replaced = ListPool<ShardFile>.Get();
+
+			try
+			{
+				AddAll(replaced, files);
+				await DeleteUnreferencedAsync(slot, state, replaced);
+			}
+			finally
+			{
+				ListPool<ShardFile>.Release(replaced);
+			}
+		}
+
+		/// <summary>Sets a version's files, adding the files it named before to <paramref name="replaced"/>.</summary>
+		private static void ReplaceVersion(SlotState state, string version, ShardFile[] files, List<ShardFile> replaced)
+		{
+			if (state.Versions.TryGetValue(version, out var previous))
+				AddAll(replaced, previous);
+
+			state.Versions[version] = files;
+		}
+
+		private async TaskType ReplaceVersionAndCollectAsync(string slot, SlotState state, string version, ShardFile[] files)
+		{
+			var replaced = ListPool<ShardFile>.Get();
+
+			try
+			{
+				ReplaceVersion(state, version, files, replaced);
+				await DeleteUnreferencedAsync(slot, state, replaced);
+			}
+			finally
+			{
+				ListPool<ShardFile>.Release(replaced);
+			}
+		}
+
+		/// <summary>
+		/// Drops what this instance believes about the slot's versions after an operation on them failed part
+		/// way: the next operation lists and reads them again before it deletes anything.
+		/// </summary>
+		private void ForgetVersions(string slot, SlotState state)
+		{
+			state.Versions = null;
+			_catalog.Forget(slot);
+		}
+
+		/// <summary>The files a version names: as known, or read from its envelope (none when it is unreadable).</summary>
+		private async EnvelopeFilesTask KnownOrReadVersionFilesAsync(string slot, SlotState state, string version,
+			CancellationToken cancellation)
+		{
+			if (state.Versions.TryGetValue(version, out var files))
+				return files;
+
+			return await TryReadEnvelopeFilesAsync(SlotVersionNames.BuildKey(slot, version), cancellation)
+				?? Array.Empty<ShardFile>();
+		}
+
+		#endregion
 
 		/// <inheritdoc />
 		/// <remarks>
@@ -283,30 +642,122 @@ namespace Saesentsessis.Persistence.Layout
 		/// this instance has neither read nor written yields an empty span, so the first save of a
 		/// session writes every shard. That is the honest answer: this layout genuinely does not
 		/// know what is on disk until it has looked, and guessing "everything is there" is what
-		/// produces an envelope pointing at files that were never written.
+		/// produces an envelope pointing at files that were never written. A restored slot reports
+		/// nothing either, until it is loaded or saved.
 		/// </remarks>
 		public ReadOnlySpan<SerializableGuid> GetPersistedIds(string slot)
-			=> _slots.TryGetValue(slot, out var state) ? state.Ids : default;
+			=> _slots.TryGetValue(slot, out var state) && state.ReportsNothing == false ? state.Ids : default;
 
 		/// <summary>
-		/// Records the membership of the envelope already stored for <paramref name="slot"/>, if
-		/// there is a readable one. A missing or unreadable envelope leaves the slot unknown.
+		/// Makes sure this instance knows the slot: the membership of its live envelope (read once, if
+		/// there is a readable one) and the files its versions name (found by listing once).
 		/// </summary>
-		private async TaskType LearnMembershipAsync(string slot, CancellationToken cancellation)
+		private async TaskType PrepareAsync(string slot, CancellationToken cancellation)
 		{
-			var read = await _storage.TryReadAsync(slot, Allocator.Persistent, cancellation);
+			if (_slots.TryGetValue(slot, out var state) == false)
+			{
+				var read = await _storage.TryReadAsync(slot, Allocator.Persistent, cancellation);
+				state = new SlotState();
 
-			if (read.Found == false)
-				return;
+				if (read.Found)
+				{
+					try
+					{
+						state.SetLive(DecodeEnvelope(read.Data));
+					}
+					catch (SaveCorruptedException)
+					{
+						// Nothing to diff against; the sweep and DeleteAsync can still clear the slot through
+						// a listing.
+					}
+					finally
+					{
+						read.Dispose();
+					}
+				}
+
+				// Looked up for a version call, not loaded: whatever the game saves next didn't come from
+				// this envelope, so it is written whole (GetPersistedIds reports nothing until a load or save).
+				state.ReportsNothing = true;
+				_slots[slot] = state;
+			}
+
+			if (state.Versions == null)
+				await DiscoverVersionsAsync(slot, state, cancellation);
+		}
+
+		/// <summary>
+		/// Lists the storage once and reads the envelope of every version of the slot, so their files are
+		/// never deleted and their generations never reused. The shard files the listing finds are kept for
+		/// the slot's first sweep. Over a storage that can't list, only <c>old</c> is looked for.
+		/// </summary>
+		private async TaskType DiscoverVersionsAsync(string slot, SlotState state, CancellationToken cancellation)
+		{
+			var versions = new VersionTable(StringComparer.Ordinal);
+			var keys = ListPool<StorageKeyInfo>.Get();
+			var versionNames = ListPool<string>.Get();
 
 			try
 			{
-				RememberMembership(slot, DecodeEnvelope(read.Data));
+				if (state.IsSwept == false)
+					state.PendingSweep = null;
+
+				var listed = await TryListAsync(keys, cancellation);
+				_catalog.SetCanList(listed);
+
+				if (listed)
+				{
+					foreach (var info in keys)
+					{
+						if (IsShardKeyOf(info.Key, slot))
+						{
+							if (state.IsSwept == false)
+								(state.PendingSweep ??= new List<string>()).Add(info.Key);
+						}
+						else if (TryGetVersionOf(info.Key, slot, out var version))
+						{
+							versionNames.Add(version);
+						}
+					}
+				}
+				else
+				{
+					versionNames.Add(SlotVersionNames.Previous);
+				}
+
+				foreach (var version in versionNames)
+				{
+					var files = await TryReadEnvelopeFilesAsync(SlotVersionNames.BuildKey(slot, version), cancellation);
+
+					// Unlisted and missing: no such version. Listed and unreadable: kept, naming no files.
+					if (files != null || listed)
+						versions[version] = files ?? Array.Empty<ShardFile>();
+				}
+
+				state.Versions = versions;
+			}
+			finally
+			{
+				ListPool<StorageKeyInfo>.Release(keys);
+				ListPool<string>.Release(versionNames);
+			}
+		}
+
+		/// <summary>The files the envelope at <paramref name="key"/> names; null when it is missing or unreadable.</summary>
+		private async EnvelopeFilesTask TryReadEnvelopeFilesAsync(string key, CancellationToken cancellation)
+		{
+			var read = await _storage.TryReadAsync(key, Allocator.Persistent, cancellation);
+
+			if (read.Found == false)
+				return null;
+
+			try
+			{
+				return FilesOf(DecodeEnvelope(read.Data));
 			}
 			catch (SaveCorruptedException)
 			{
-				// Nothing to diff against; the sweep and DeleteAsync can still clear the slot through a
-				// listing.
+				return null;
 			}
 			finally
 			{
@@ -317,21 +768,27 @@ namespace Saesentsessis.Persistence.Layout
 		/// <summary>
 		/// Gives every record of <paramref name="envelope"/> its generation and collects what the commit
 		/// will replace. Rewritten shards (in <paramref name="ranges"/>) go one generation past the one
-		/// this layout last saw, or to 1 when it saw none; the others keep theirs. Fills
-		/// <paramref name="written"/> with each rewritten shard's new generation and
-		/// <paramref name="replaced"/> with the previous files of rewritten shards and the files of shards
-		/// the envelope no longer holds.
+		/// this layout last saw, or to 1 when it saw none, skipping generations a version still names;
+		/// the others keep theirs. Fills <paramref name="written"/> with each rewritten shard's new
+		/// generation and <paramref name="replaced"/> with the previous files of rewritten shards and the
+		/// files of shards the envelope no longer holds.
 		/// </summary>
-		private void PlanGenerations(string slot, in SaveEnvelope envelope, NativeArray<ShardBlobRange> ranges,
+		private static void PlanGenerations(string slot, SlotState state, in SaveEnvelope envelope, NativeArray<ShardBlobRange> ranges,
 			Dictionary<SerializableGuid, uint> written, List<ShardFile> replaced)
 		{
 			var previous = DictionaryPool<SerializableGuid, uint>.Get();
 
+			// Only versions can hold a generation the plain "previous + 1" would land on (after a restore,
+			// or a shard that left the slot and came back), so the set exists only when there are any.
+			var taken = state.Versions.Count > 0 ? HashSetPool<ShardFile>.Get() : null;
+
 			try
 			{
-				if (_slots.TryGetValue(slot, out var state))
-					for (var i = 0; i < state.Ids.Length; i++)
-						previous[state.Ids[i]] = state.Generations[i];
+				for (var i = 0; i < state.Ids.Length; i++)
+					previous[state.Ids[i]] = state.Generations[i];
+
+				if (taken != null)
+					AddReferenced(taken, state);
 
 				foreach (var range in ranges)
 					written[range.Id] = 0;
@@ -345,8 +802,13 @@ namespace Saesentsessis.Persistence.Layout
 
 					if (written.ContainsKey(record.Id))
 					{
-						record.Generation = NextGeneration(hadFile, generation);
-						written[record.Id] = record.Generation;
+						var next = NextGeneration(hadFile, generation);
+
+						while (taken != null && taken.Contains(new ShardFile(record.Id, next)))
+							next = NextGeneration(true, next);
+
+						record.Generation = next;
+						written[record.Id] = next;
 
 						if (hadFile)
 							replaced.Add(new ShardFile(record.Id, generation));
@@ -379,6 +841,9 @@ namespace Saesentsessis.Persistence.Layout
 			finally
 			{
 				DictionaryPool<SerializableGuid, uint>.Release(previous);
+
+				if (taken != null)
+					HashSetPool<ShardFile>.Release(taken);
 			}
 		}
 
@@ -391,92 +856,160 @@ namespace Saesentsessis.Persistence.Layout
 			=> hadFile && previous != uint.MaxValue ? previous + 1 : 1u;
 
 		/// <summary>
-		/// Deletes every shard file of <paramref name="slot"/> the committed <paramref name="envelope"/>
-		/// doesn't name: leftovers of a crash before or after an earlier commit. Does nothing over a
-		/// storage that can't list.
+		/// Deletes each of <paramref name="candidates"/> that no envelope, live or kept, names any more.
 		/// </summary>
-		private async TaskType SweepAsync(string slot, SaveEnvelope envelope, CancellationToken cancellation)
+		/// <remarks>
+		/// Runs after a commit, so it never throws and takes no cancellation: the operation it cleans up
+		/// after is done, and reporting it as failed (or cancelled) would be wrong. A file it couldn't
+		/// delete is logged and left to the next sweep. Skipped while the versions aren't known (after a
+		/// failed version operation), since what they name can't be spared then.
+		/// </remarks>
+		private async TaskType DeleteUnreferencedAsync(string slot, SlotState state, List<ShardFile> candidates)
 		{
-			var committed = HashSetPool<string>.Get();
+			if (candidates.Count == 0 || state.Versions == null)
+				return;
+
+			var referenced = HashSetPool<ShardFile>.Get();
+			var deleted = HashSetPool<ShardFile>.Get();
 
 			try
 			{
-				for (var i = 0; i < envelope.RecordCount; i++)
-				{
-					var record = envelope.Records[i];
-					committed.Add(BuildShardKey(slot, record.Id, record.Generation));
-				}
+				AddReferenced(referenced, state);
 
-				await DeleteListedShardFilesAsync(slot, committed, cancellation);
+				foreach (var file in candidates)
+					if (referenced.Contains(file) == false && deleted.Add(file))
+						await _storage.DeleteAsync(BuildShardKey(slot, file.Id, file.Generation), CancellationToken.None);
+			}
+			catch (Exception exception)
+			{
+				LogCleanUpFailure(slot, exception);
 			}
 			finally
 			{
-				HashSetPool<string>.Release(committed);
+				HashSetPool<ShardFile>.Release(referenced);
+				HashSetPool<ShardFile>.Release(deleted);
 			}
 		}
 
 		/// <summary>
-		/// Deletes every shard file key of <paramref name="slot"/> except those in
-		/// <paramref name="keep"/> (none when null). Returns false, having deleted nothing, when the
-		/// storage cannot list its keys.
+		/// Deletes every shard file of <paramref name="slot"/> the listing found when the slot was first
+		/// looked at and no envelope names: leftovers of a crash before or after an earlier commit. Does
+		/// nothing over a storage that can't list.
 		/// </summary>
-		private async BoolTask DeleteListedShardFilesAsync(string slot, HashSet<string> keep, CancellationToken cancellation)
+		/// <remarks>
+		/// Like <see cref="DeleteUnreferencedAsync"/>, it runs after a commit and never throws. The slot
+		/// counts as swept only once every delete went through; otherwise the next save tries again.
+		/// </remarks>
+		private async TaskType SweepAsync(string slot, SlotState state)
+		{
+			var pending = state.PendingSweep;
+
+			if (pending == null)
+			{
+				state.IsSwept = true;
+				return;
+			}
+
+			if (state.Versions == null)
+				return;
+
+			var keep = HashSetPool<string>.Get();
+			var referenced = HashSetPool<ShardFile>.Get();
+
+			try
+			{
+				AddReferenced(referenced, state);
+
+				foreach (var file in referenced)
+					keep.Add(BuildShardKey(slot, file.Id, file.Generation));
+
+				foreach (var key in pending)
+					if (keep.Contains(key) == false)
+						await _storage.DeleteAsync(key, CancellationToken.None);
+
+				state.PendingSweep = null;
+				state.IsSwept = true;
+			}
+			catch (Exception exception)
+			{
+				LogCleanUpFailure(slot, exception);
+			}
+			finally
+			{
+				HashSetPool<string>.Release(keep);
+				HashSetPool<ShardFile>.Release(referenced);
+			}
+		}
+
+		private static void LogCleanUpFailure(string slot, Exception exception)
+			=> UnityEngine.Debug.LogWarning(
+				$"[MultiFileSaveLayout] Slot '{slot}' was saved, but deleting the files it no longer needs failed; " +
+				$"they stay until the slot's next sweep or delete. {exception.GetType().Name}: {exception.Message}");
+
+		/// <summary>Lists the storage into <paramref name="keys"/>; false when it can't list.</summary>
+		private async BoolTask TryListAsync(List<StorageKeyInfo> keys, CancellationToken cancellation)
 		{
 			if ((_storage is IListableStorage listable) == false)
 				return false;
 
-			var keys = ListPool<StorageKeyInfo>.Get();
-
 			try
 			{
-				try
-				{
-					await listable.PopulateAsync(keys, cancellation);
-				}
-				catch (NotSupportedException)
-				{
-					// Listable in type only: a TransformStorage over an unlistable storage, or
-					// PlayerPrefs on a platform without a reader.
-					return false;
-				}
-
-				foreach (var info in keys)
-					if (IsShardKeyOf(info.Key, slot) && (keep == null || keep.Contains(info.Key) == false))
-						await _storage.DeleteAsync(info.Key, cancellation);
-
+				await listable.PopulateAsync(keys, cancellation);
 				return true;
 			}
-			finally
+			catch (NotSupportedException)
 			{
-				ListPool<StorageKeyInfo>.Release(keys);
+				// Listable in type only: a TransformStorage over an unlistable storage, or
+				// PlayerPrefs on a platform without a reader.
+				return false;
 			}
 		}
 
-		private SlotState RememberMembership(string slot, in SaveEnvelope envelope)
+		private void RememberMembership(string slot, in SaveEnvelope envelope)
 		{
-			var records = envelope.Records;
-
 			if (_slots.TryGetValue(slot, out var state) == false)
 			{
 				state = new SlotState();
 				_slots[slot] = state;
 			}
 
-			// Reuse the arrays whenever the count matches, so the steady state — saving the same set
-			// over and over — allocates nothing here.
-			if (state.Ids.Length != records.Length)
-			{
-				state.Ids = new SerializableGuid[records.Length];
-				state.Generations = new uint[records.Length];
-			}
+			state.SetLive(envelope);
+		}
+
+		private static void AddReferenced(HashSet<ShardFile> destination, SlotState state)
+		{
+			for (var i = 0; i < state.Ids.Length; i++)
+				destination.Add(new ShardFile(state.Ids[i], state.Generations[i]));
+
+			if (state.Versions == null)
+				return;
+
+			foreach (var files in state.Versions.Values)
+				AddAll(destination, files);
+		}
+
+		private static void AddAll(ICollection<ShardFile> destination, ShardFile[] files)
+		{
+			if (files == null)
+				return;
+
+			foreach (var file in files)
+				destination.Add(file);
+		}
+
+		private static ShardFile[] FilesOf(in SaveEnvelope envelope)
+		{
+			var records = envelope.Records;
+
+			if (records.Length == 0)
+				return Array.Empty<ShardFile>();
+
+			var files = new ShardFile[records.Length];
 
 			for (var i = 0; i < records.Length; i++)
-			{
-				state.Ids[i] = records[i].Id;
-				state.Generations[i] = records[i].Generation;
-			}
+				files[i] = new ShardFile(records[i].Id, records[i].Generation);
 
-			return state;
+			return files;
 		}
 
 		/// <summary>
@@ -566,8 +1099,8 @@ namespace Saesentsessis.Persistence.Layout
 		/// <inheritdoc />
 		/// <remarks>
 		/// Inverts <see cref="BuildShardKey"/>. A key whose last segment looks like a shard file's
-		/// (32 hex characters, optionally <c>-</c> and 8 more) is a shard file, and its slot is
-		/// everything before that last <c>'/'</c>; any other key is a slot's envelope, so the slot is
+		/// (32 hex characters, optionally <c>-</c> and 8 more) or a version's is a satellite, and its slot
+		/// is everything before that last <c>'/'</c>; any other key is a slot's envelope, so the slot is
 		/// the whole key, <c>'/'</c> included. Both answers are slices of the caller's string, so
 		/// grouping a listing costs no allocation at all.
 		/// </remarks>
@@ -582,19 +1115,43 @@ namespace Saesentsessis.Persistence.Layout
 
 			var separator = storageKey.LastIndexOf('/');
 
-			slot = separator > 0 && IsShardSegment(storageKey[(separator + 1)..])
-				? storageKey[..separator]
-				: storageKey;
+			if (separator > 0)
+			{
+				var segment = storageKey[(separator + 1)..];
 
+				if (IsShardSegment(segment) || SlotVersionNames.IsReservedSegment(segment))
+				{
+					slot = storageKey[..separator];
+					return true;
+				}
+			}
+
+			slot = storageKey;
 			return true;
 		}
 
 		/// <summary>Whether <paramref name="key"/> is a shard file key, of any generation, of exactly this slot.</summary>
 		private static bool IsShardKeyOf(string key, string slot)
-			=> key.Length > slot.Length + 1
+			=> key != null
+				&& key.Length > slot.Length + 1
 				&& key[slot.Length] == '/'
 				&& key.AsSpan(0, slot.Length).SequenceEqual(slot.AsSpan())
 				&& IsShardSegment(key.AsSpan(slot.Length + 1));
+
+		/// <summary>Whether <paramref name="key"/> is a well-formed version key of exactly this slot.</summary>
+		private static bool TryGetVersionOf(string key, string slot, out string version)
+		{
+			version = null;
+
+			if (key == null
+				|| SlotVersionNames.TryGetVersionKey(key.AsSpan(), out var owner, out var name) == false
+				|| owner.SequenceEqual(slot.AsSpan()) == false
+				|| SlotVersionNames.IsValid(name) == false)
+				return false;
+
+			version = name.ToString();
+			return true;
+		}
 
 		/// <summary>
 		/// The last segment of every shard key: 32 hex digits, optionally followed by <c>-</c> and 8
@@ -682,11 +1239,12 @@ namespace Saesentsessis.Persistence.Layout
 		public void Dispose()
 		{
 			_slots.Clear();
+			_catalog.Clear();
 			_storage?.Dispose();
 		}
 
 		/// <summary>One shard file: which shard, at which generation.</summary>
-		private readonly struct ShardFile
+		internal readonly struct ShardFile : IEquatable<ShardFile>
 		{
 			public readonly SerializableGuid Id;
 			public readonly uint Generation;
@@ -696,6 +1254,22 @@ namespace Saesentsessis.Persistence.Layout
 				Id = id;
 				Generation = generation;
 			}
+
+			public bool Equals(ShardFile other) => Generation == other.Generation && Id.Equals(other.Id);
+
+			public override bool Equals(object obj) => obj is ShardFile other && Equals(other);
+
+			public override int GetHashCode() => Id.GetHashCode() * 31 + (int)Generation;
+		}
+
+		/// <summary>The files each kept version of a slot names, by version name.</summary>
+#if ENABLE_PERSISTENCE_SAFE_CONCURRENCY
+		private sealed class VersionTable : ConcurrentDictionary<string, ShardFile[]>
+#else
+		private sealed class VersionTable : Dictionary<string, ShardFile[]>
+#endif
+		{
+			public VersionTable(IEqualityComparer<string> comparer) : base(comparer) { }
 		}
 
 		/// <summary>What this layout last saw of one slot.</summary>
@@ -704,8 +1278,55 @@ namespace Saesentsessis.Persistence.Layout
 			public SerializableGuid[] Ids = Array.Empty<SerializableGuid>();
 			public uint[] Generations = Array.Empty<uint>();
 
+			/// <summary>Whether a readable live envelope is known to exist.</summary>
+			public bool HasLive;
+
+			/// <summary>Set by a restore: <see cref="GetPersistedIds"/> reports nothing until the next load or save.</summary>
+			public bool ReportsNothing;
+
 			/// <summary>Whether this instance has swept the slot's stray files since it learned about it.</summary>
 			public bool IsSwept;
+
+			/// <summary>The files each kept version names; null until the versions were looked up.</summary>
+			public VersionTable Versions;
+
+			/// <summary>The slot's shard file keys the version lookup listed, for the first sweep.</summary>
+			public List<string> PendingSweep;
+
+			public void SetLive(in SaveEnvelope envelope)
+			{
+				var records = envelope.Records;
+
+				// Reuse the arrays whenever the count matches, so the steady state — saving the same set
+				// over and over — allocates nothing here.
+				if (Ids.Length != records.Length)
+				{
+					Ids = new SerializableGuid[records.Length];
+					Generations = new uint[records.Length];
+				}
+
+				for (var i = 0; i < records.Length; i++)
+				{
+					Ids[i] = records[i].Id;
+					Generations[i] = records[i].Generation;
+				}
+
+				HasLive = true;
+				ReportsNothing = false;
+			}
+
+			public ShardFile[] LiveFiles()
+			{
+				if (Ids.Length == 0)
+					return Array.Empty<ShardFile>();
+
+				var files = new ShardFile[Ids.Length];
+
+				for (var i = 0; i < Ids.Length; i++)
+					files[i] = new ShardFile(Ids[i], Generations[i]);
+
+				return files;
+			}
 		}
 	}
 }

@@ -19,12 +19,13 @@ namespace Saesentsessis.Persistence.EditorTests
 			yield return new EnterPlayMode();
 
 			// Taken during the session and never released: what a save cut off by the stop button leaves.
-			StorageGate.Get("play-session-gate-" + Guid.NewGuid().ToString("N")).Enter();
-			Assert.Greater(StorageGate.TrackedResources, 0);
+			var resource = "play-session-gate-" + Guid.NewGuid().ToString("N");
+			StorageGate.Get(resource).Enter();
+			Assert.IsTrue(StorageGate.IsHeld(resource));
 
 			yield return new ExitPlayMode();
 
-			Assert.AreEqual(0, StorageGate.TrackedResources,
+			Assert.IsFalse(StorageGate.IsHeld(resource),
 				"A gate held when play mode ends must not survive into the next session.");
 		}
 	}

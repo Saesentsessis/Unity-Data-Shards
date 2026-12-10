@@ -21,6 +21,8 @@ the dirty set. Shards are serialized into their final position, so the recommend
 copies the payload zero times on its way to disk. No exact-size buffer contracts. No main-thread
 serialization stalls.
 
+![Logo](https://raw.githubusercontent.com/Saesentsessis/Unity-Data-Shards/main/resources/images/Logo.png)
+
 ## The Problem & The Solution
 
 Typical Unity save systems serialize one monolithic object graph: every save rewrites
@@ -90,6 +92,10 @@ reversible `IStorageTransform` chain — zero changes to the manager or layouts.
 Dependency-free `DeflateTransform`, `AesCbcHmacTransform` (AES-256-CBC + HMAC-SHA256,
 encrypt-then-MAC) and `XorTransform` ship in the box; LZ4 and Zstandard are one-file
 samples.
+- **Slot Versions:** a save can keep the previous one as `old`, and any slot can keep dated
+backups, listed, loaded and restored through `SaveManager`. With `FileStorage` keeping the previous
+save is a rename, no extra I/O; multi-file versions share the shard files that didn't change. The
+Backups sample adds timed automatic backups and a load that restores the newest version that loads.
 
 ## Key Types
 
@@ -137,10 +143,11 @@ postfix set (see [Listing slots](https://github.com/Saesentsessis/Unity-Data-Sha
 
 **Data over time**
 
-| Type                  | Purpose                                                                          | Reference                                                                                                                                                 |
-|-----------------------|----------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `MigrationRegistry`   | Upgrades old shard data on load, raw or typed, even after the old class is gone. | [Migrations](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/Migrations.md)                     |
-| `ShardImportPipeline` | Converts saves from another system into shards, once.                            | [Shard Import Pipeline](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/ShardImportPipeline.md) |
+| Type                   | Purpose                                                                          | Reference                                                                                                                                                 |
+|------------------------|----------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `MigrationRegistry`    | Upgrades old shard data on load, raw or typed, even after the old class is gone. | [Migrations](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/Migrations.md)                     |
+| `ShardImportPipeline`  | Converts saves from another system into shards, once.                            | [Shard Import Pipeline](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/ShardImportPipeline.md) |
+| `IVersionedSaveLayout` | Keeps the previous save and backups of a slot; lists, loads and restores them.   | [Slot Versions](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/SlotVersions.md)                |
 
 **Tools**
 
@@ -322,7 +329,7 @@ Rough sketches, not commitments — anything here may change shape or not ship a
 - [ ] **Layout-driven serialization.** Invert the manager/layout relationship so a layout pulls one
   shard at a time instead of being handed a full arena. This is what would bring
   `MultiFileSaveLayout` from 47× its theoretical floor down to it — see
-  [docs/performance-assesment.md](../../../docs/performance-assesment.md).
+  [docs/performance-assesment.md](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/docs/performance-assesment.md).
 
 ## Contributing
 
@@ -351,6 +358,9 @@ in the wrong direction.
 This package was inspired by:
 
 - **git-amend** — [Better Save/Load using Data Binding in Unity](https://youtu.be/z1sMhGIgfoo?si=EdouhvjAMAMoth8I)
+- **Valheim** (Iron Gate) — its world backups: the previous save kept as `.old`, plus timed, dated auto backups;
+  the model for [slot versions](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/SlotVersions.md)
+- **Baldur's Gate 3** (Larian Studios) — its rotating ring of autosave slots, each autosave replacing the oldest
 
 ## License
 

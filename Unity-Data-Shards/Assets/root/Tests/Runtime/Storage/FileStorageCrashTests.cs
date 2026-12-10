@@ -282,6 +282,12 @@ namespace Saesentsessis.Persistence.Tests
 				SystemFileOperations.Instance.WriteAndFlush(path, data);
 			}
 
+			public void CopyAndFlush(string source, string destination)
+			{
+				Step($"CopyAndFlush {Role(source)} -> {Role(destination)}");
+				SystemFileOperations.Instance.CopyAndFlush(source, destination);
+			}
+
 			public void Move(string source, string destination)
 			{
 				Step($"Move {Role(source)} -> {Role(destination)}");

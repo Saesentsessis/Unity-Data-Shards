@@ -101,6 +101,17 @@ To send fewer bytes, put a compression transform in front of the storage with [`
 var storage = new TransformStorage(new CloudSaveStorage(), new DeflateTransform());
 ```
 
+## Kept versions
+
+Cloud Save can't rename a file, so [slot versions](SlotVersions.md) are copies, and each one is a file:
+
+- **Keeping the previous save doubles that save's traffic.** With `SingleFileSaveLayout`, a keeping save downloads the
+  previous save and uploads it again under `slot.old` before uploading the new one. Keep versions on manual saves or at
+  intervals, not on every autosave.
+- **Each version is one of the player's 200 files.** A single-file slot with `old` and N backups uses N + 2. With
+  `MultiFileSaveLayout` a version also keeps every shard file that changed after it.
+- The time of `old` in a listing costs one download per slot and session (the listing reports no modification times).
+
 ## Listing slots
 
 `CloudSaveStorage` implements `IListableStorage`, so a [`SaveSlotBrowser`](SaveSlotBrowser.md) can list the player's

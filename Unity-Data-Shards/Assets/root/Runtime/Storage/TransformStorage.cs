@@ -31,7 +31,7 @@ namespace Saesentsessis.Persistence.Storage
 	/// takes a second pair, which then stays in the pool. Peak memory is therefore two buffers of the
 	/// largest transformed value per write that was in flight at once.
 	/// </remarks>
-	public sealed class TransformStorage : IStorage, IListableStorage
+	public sealed class TransformStorage : IStorage, IListableStorage, IMovableStorage
 	{
 		private readonly IStorage _inner;
 		private readonly IStorageTransform[] _transforms;
@@ -162,6 +162,68 @@ namespace Saesentsessis.Persistence.Storage
 				$"[TransformStorage] The wrapped {_inner.GetType().Name} does not implement IListableStorage, " +
 				"so this chain cannot enumerate its keys.");
 		}
+
+		/// <inheritdoc />
+		/// <remarks>
+		/// Moves the stored bytes as they are, compressed and encrypted: the chain never runs. Through the
+		/// wrapped storage's own move when it has one, by reading and writing its bytes otherwise.
+		/// </remarks>
+		public BoolTask MoveAsync(string source, string destination, CancellationToken cancellation = default)
+		{
+			StorageKeyOperations.ThrowIfInvalid(this, source, destination);
+
+			return _inner is IMovableStorage movable
+				? movable.MoveAsync(source, destination, cancellation)
+				: StorageKeyOperations.MoveByCopyAsync(_inner, source, destination, cancellation);
+		}
+
+		/// <inheritdoc />
+		/// <remarks>Copies the stored bytes as they are, like <see cref="MoveAsync"/>.</remarks>
+		public BoolTask CopyAsync(string source, string destination, CancellationToken cancellation = default)
+		{
+			StorageKeyOperations.ThrowIfInvalid(this, source, destination);
+
+			return _inner is IMovableStorage movable
+				? movable.CopyAsync(source, destination, cancellation)
+				: StorageKeyOperations.CopyByReadAsync(_inner, source, destination, cancellation);
+		}
+
+		/// <inheritdoc />
+		/// <remarks>
+		/// The chain runs on <paramref name="data"/> once, as for <see cref="WriteAsync"/>; the previous value
+		/// moves as stored, like <see cref="MoveAsync"/>.
+		/// </remarks>
+		public BoolTask WriteKeepingPreviousAsync(string key, NativeArray<byte> data, string previousKey,
+			CancellationToken cancellation = default)
+		{
+			StorageKeyOperations.ThrowIfInvalid(this, key, previousKey);
+
+			return TransformKeepingPreviousAsync(key, data, previousKey, cancellation);
+		}
+
+		private async BoolTask TransformKeepingPreviousAsync(string key, NativeArray<byte> data, string previousKey,
+			CancellationToken cancellation)
+		{
+			if (_transforms.Length == 0)
+				return await KeepAndWriteInnerAsync(key, data, previousKey, cancellation);
+
+			var pair = RentPair();
+
+			try
+			{
+				var transformed = ApplyChain(data, pair);
+				return await KeepAndWriteInnerAsync(key, transformed, previousKey, cancellation);
+			}
+			finally
+			{
+				ReturnPair(pair);
+			}
+		}
+
+		private BoolTask KeepAndWriteInnerAsync(string key, NativeArray<byte> data, string previousKey, CancellationToken cancellation)
+			=> _inner is IMovableStorage movable
+				? movable.WriteKeepingPreviousAsync(key, data, previousKey, cancellation)
+				: StorageKeyOperations.WriteAfterCopyAsync(_inner, key, data, previousKey, cancellation);
 
 		public BoolTask ExistsAsync(string key, CancellationToken cancellation = default)
 			=> _inner.ExistsAsync(key, cancellation);

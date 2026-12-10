@@ -2,7 +2,7 @@
 """Puts a Unity test project into one cell of the CI test matrix.
 
     configure_test_project.py <project> [--defines "A;B"] [--unitask <version>] [--newtonsoft <version>]
-                              [--group <name>]
+                              [--group <name>] [--samples "A;B"]
 
 --defines  Scripting define symbols for the build target group, replacing whatever the project has
            for it. Empty (the default) removes them all.
@@ -17,14 +17,21 @@
            compiles the Newtonsoft integration and its tests. Omitted or empty: it stays out, so
            the run also proves the package builds and passes without it.
 
-Only ProjectSettings/ProjectSettings.asset and Packages/manifest.json are written. Both are tracked,
-so `git checkout -- <the two files>` undoes everything this script does.
+--samples  Copies each named sample from the package's Samples~ folder (the package is found through
+           its file: path in Packages/manifest.json) into Assets/Samples/<name>, as importing it in the
+           Package Manager would, so the sample and its tests compile and run. Only samples that need
+           no other package belong here.
+
+ProjectSettings/ProjectSettings.asset and Packages/manifest.json are written; both are tracked, so
+`git checkout -- <the two files>` undoes that. Imported samples land in Assets/Samples, which is not
+tracked: delete it to undo them.
 """
 import argparse
 import io
 import json
 import os
 import re
+import shutil
 import sys
 
 UNITASK = "com.cysharp.unitask"
@@ -91,6 +98,28 @@ def add_dependency(project, package, version, needs_scope):
     write(path, updated)
 
 
+def import_samples(project, names):
+    manifest = read(os.path.join(project, "Packages", "manifest.json"))
+    match = re.search(r'"com\.saesentsessis\.unity-data-shards"\s*:\s*"file:([^"]+)"', manifest)
+    if match is None:
+        sys.exit("error: the manifest doesn't reference the package by a file: path, so its samples can't be found")
+
+    package = os.path.normpath(os.path.join(project, "Packages", match.group(1)))
+    target = os.path.join(project, "Assets", "Samples")
+
+    for name in names:
+        source = os.path.join(package, "Samples~", name)
+        if not os.path.isdir(source):
+            sys.exit(f"error: no sample '{name}' in {os.path.join(package, 'Samples~')}")
+
+        destination = os.path.join(target, name)
+        shutil.rmtree(destination, ignore_errors=True)
+        shutil.copytree(source, destination)
+
+        if os.path.isfile(source + ".meta"):
+            shutil.copyfile(source + ".meta", destination + ".meta")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("project")
@@ -98,6 +127,7 @@ def main():
     parser.add_argument("--unitask", default="")
     parser.add_argument("--newtonsoft", default="")
     parser.add_argument("--group", default="Standalone")
+    parser.add_argument("--samples", default="")
     arguments = parser.parse_args()
 
     defines = ";".join(part.strip() for part in arguments.defines.split(";") if part.strip())
@@ -110,9 +140,13 @@ def main():
     if newtonsoft:
         add_dependency(arguments.project, NEWTONSOFT, newtonsoft, needs_scope=False)
 
+    samples = [part.strip() for part in arguments.samples.split(";") if part.strip()]
+    if samples:
+        import_samples(arguments.project, samples)
+
     print(f"{arguments.project}: {arguments.group} defines [{defines or 'none'}], "
           f"backend {'UniTask ' + unitask if unitask else 'System.Threading.Tasks'}, "
-          f"Newtonsoft {newtonsoft or 'none'}")
+          f"Newtonsoft {newtonsoft or 'none'}, samples [{', '.join(samples) or 'none'}]")
 
 
 if __name__ == "__main__":

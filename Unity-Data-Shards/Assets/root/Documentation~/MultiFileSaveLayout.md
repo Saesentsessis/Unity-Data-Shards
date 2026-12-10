@@ -84,8 +84,10 @@ back unchanged get written again, and what makes "load slot A, save as slot B" w
 ### The first save of a session is a full write
 
 The list is kept per layout instance, in memory. A layout that hasn't loaded or saved a slot yet doesn't know what is
-on storage for it, so the first save of that slot writes every shard. Load the slot first and the first save is
-incremental.
+on storage for it, so the first save of that slot writes every shard. Load the slot first (with `LoadAsync`, or
+`LoadAsStoreAsync` for a store) and save the list you loaded, and the first save is incremental. A different list
+(shards from another slot, a loaded version, a list you wrapped yourself) is written whole, so a slot never keeps
+files that the saved shards don't match (see [Save Manager](SaveManager.md)).
 
 That first save also reads the slot's previous envelope (a small read: 32 bytes plus about 24 per shard) before
 writing, so a "new game" written over an existing slot without loading it still deletes the old game's shard files
@@ -110,6 +112,15 @@ with Cloud Save**, and keep `MultiFileSaveLayout` for `FileStorage` and other lo
 A [`TransformStorage`](TransformStorage.md) under this layout runs its transforms once per key: a save that writes N
 shard files compresses or encrypts N + 1 times.
 
+### Kept versions
+
+The layout keeps [versions](SlotVersions.md) of a slot as envelopes under `slot/<version>` that **share the shard
+files**: keeping the previous save, copying, renaming or restoring a version moves or copies one envelope, never a
+shard file. A shard file is deleted once no envelope, live or kept, names it, so a version costs only the shards that
+changed after it; and a new generation never reuses one a version still names. A layout finds a slot's versions by
+listing the storage once per slot (over a storage that can't list, only `old`). In the cloud each version's envelope,
+and every shard file only a version still names, counts against the 200-file cap.
+
 ## Properties
 
 | Property  | Description                                                                                               | Default  |
@@ -128,15 +139,17 @@ shard files compresses or encrypts N + 1 times.
 | `WriteAsync(slot, envelope, payload, ranges, ct)` | Writes one file per blob in `ranges` under the shard's next generation, then the envelope (filling in each record's `Generation`), then deletes the replaced generations and the files of shards that left the slot. The first save of a slot per layout also sweeps stray files through a listing. |
 | `ReadAsync(slot, allocator, ct)`                  | Reads the envelope and every shard file it lists, checks each hash and joins the shards into one payload. Throws `InvalidOperationException` when the slot has no save. |
 | `ExistsAsync(slot, ct)`                           | Whether the storage has the slot's envelope key.                                                                                                                        |
-| `DeleteAsync(slot, ct)`                           | Deletes the envelope first, then the slot's shard files. With a storage that can list its keys (every shipped one), it deletes every shard key of the slot, of any generation, so files a corrupted or missing envelope can't name go too; otherwise it deletes the files the envelope lists. |
+| `DeleteAsync(slot, ct)`                           | Deletes the envelope first, then the slot's versions and shard files. With a storage that can list its keys (every shipped one), it deletes every shard key and version of the slot, of any generation, so files a corrupted or missing envelope can't name go too; otherwise it deletes the files the envelope, `old` and the versions this instance knows name. |
 | `GetPersistedIds(slot)`                           | `IIncrementalSaveLayout`: the shard ids this instance knows to have a file, in envelope order. Empty for a slot it hasn't loaded or saved.                              |
-| `TryGetSlot(key, out slot)`                       | `ISlotKeyMapper`: for a shard file (last segment is 32 hex characters, optionally `-` and 8 more), the part before that last `/`; for any other key, the whole key, which is the slot's envelope. Used by [`SaveSlotBrowser`](SaveSlotBrowser.md). |
+| `TryGetSlot(key, out slot)`                       | `ISlotKeyMapper`: for a shard file (last segment is 32 hex characters, optionally `-` and 8 more) or a version (`old`, `backup_<tag>-<time>`), the part before that last `/`; for any other key, the whole key, which is the slot's envelope. Used by [`SaveSlotBrowser`](SaveSlotBrowser.md). |
+| `IVersionedSaveLayout` members                    | Kept versions: see [Slot Versions](SlotVersions.md). A restore reads the version whole (every shard file and its hash) before anything is written. |
 | `Dispose()`                                       | Forgets every slot's list and disposes the storage.                                                                                                                     |
 
 > [!NOTE]
 > **Slot names may contain `/`** (`"saves/slot-1"` saves, loads and lists under its full name), with one exception:
 > the last segment of a slot name may not look like a shard file's (32 hex characters, optionally followed by `-` and
-> 8 more). `WriteAsync` throws `ArgumentException` for such a name.
+> 8 more) or a version's (see [Slot Versions](SlotVersions.md#version-names)). `SaveManager` refuses such a name on
+> every call, and `WriteAsync` with `ArgumentException`.
 
 ## Memory and cost
 
