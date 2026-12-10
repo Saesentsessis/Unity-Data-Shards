@@ -663,6 +663,7 @@ namespace Saesentsessis.Persistence.Tests
 
 			await manager.SaveAsync(Slot, shards);
 			var writes = storage.WriteCounts[Slot];
+			var deletes = storage.DeleteCount;
 
 			manager.Dispose();
 
@@ -682,7 +683,7 @@ namespace Saesentsessis.Persistence.Tests
 
 			Assert.AreEqual(4, refused, "A disposed manager must say so, not fail somewhere inside a released chain.");
 			Assert.AreEqual(writes, storage.WriteCounts[Slot]);
-			Assert.AreEqual(0, storage.DeleteCount);
+			Assert.AreEqual(deletes, storage.DeleteCount, "nothing deleted after the dispose");
 			Assert.IsTrue(storage.Data.ContainsKey(Slot), "A refused delete must leave the slot alone.");
 		});
 

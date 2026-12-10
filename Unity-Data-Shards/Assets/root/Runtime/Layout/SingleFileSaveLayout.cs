@@ -7,11 +7,13 @@ using TaskType = Cysharp.Threading.Tasks.UniTask;
 using BoolTask = Cysharp.Threading.Tasks.UniTask<bool>;
 using IntTask = Cysharp.Threading.Tasks.UniTask<int>;
 using SaveLayoutTask = Cysharp.Threading.Tasks.UniTask<Saesentsessis.Persistence.Layout.SaveLayoutResult>;
+using SlotMetadataTask = Cysharp.Threading.Tasks.UniTask<Saesentsessis.Persistence.Core.SlotMetadata>;
 #else
 using TaskType = System.Threading.Tasks.Task;
 using BoolTask = System.Threading.Tasks.Task<bool>;
 using IntTask = System.Threading.Tasks.Task<int>;
 using SaveLayoutTask = System.Threading.Tasks.Task<Saesentsessis.Persistence.Layout.SaveLayoutResult>;
+using SlotMetadataTask = System.Threading.Tasks.Task<Saesentsessis.Persistence.Core.SlotMetadata>;
 #endif
 using Saesentsessis.Persistence.Buffers;
 using Saesentsessis.Persistence.Core;
@@ -45,7 +47,7 @@ namespace Saesentsessis.Persistence.Layout
 	/// read and a write of the whole save. Deleting a slot deletes its versions.
 	/// </para>
 	/// </remarks>
-	public sealed class SingleFileSaveLayout : ISaveLayout, ISlotKeyMapper, IVersionedSaveLayout
+	public sealed class SingleFileSaveLayout : ISaveLayout, ISlotKeyMapper, IVersionedSaveLayout, ISlotMetadataLayout
 	{
 		// guid(16) + offset(4) + length(4)
 		private const int RangeSize = 24;
@@ -57,9 +59,12 @@ namespace Saesentsessis.Persistence.Layout
 
 		private readonly SlotVersionCatalog _versions = new();
 
+		private readonly SlotMetadataFiles _metadata;
+
 		public SingleFileSaveLayout(IStorage storage)
 		{
 			_storage = storage ?? throw new ArgumentNullException(nameof(storage));
+			_metadata = new SlotMetadataFiles(_storage);
 		}
 
 		// Single-file packing rewrites the whole payload, so every shard is needed.
@@ -106,7 +111,10 @@ namespace Saesentsessis.Persistence.Layout
 
 			try
 			{
-				return Unpack(read.Data, allocator);
+				var result = Unpack(read.Data, allocator);
+				_metadata.Observe(slot, key == slot ? null : key[(slot.Length + 1)..], result.Envelope);
+
+				return result;
 			}
 			catch
 			{
@@ -128,6 +136,7 @@ namespace Saesentsessis.Persistence.Layout
 		public async TaskType DeleteAsync(string slot, CancellationToken cancellation = default)
 		{
 			_versions.Forget(slot);
+			_metadata.Forget(slot);
 
 			var keys = ListPool<string>.Get();
 
@@ -140,6 +149,8 @@ namespace Saesentsessis.Persistence.Layout
 				catch (NotSupportedException)
 				{
 					keys.Add(SlotVersionNames.BuildKey(slot, SlotVersionNames.Previous));
+					keys.Add(SlotVersionNames.MetadataKey(slot, SlotVersionNames.Previous));
+					keys.Add(SlotVersionNames.MetadataKey(slot));
 				}
 
 				foreach (var key in keys)
@@ -166,6 +177,7 @@ namespace Saesentsessis.Persistence.Layout
 
 			try
 			{
+				// Its metadata file follows in CommitMetadataAsync, which SaveManager calls next.
 				return await StorageKeyOperations.WriteKeepingPreviousAsync(_storage, slot, payload,
 					SlotVersionNames.BuildKey(slot, keepPreviousAs), cancellation);
 			}
@@ -200,7 +212,11 @@ namespace Saesentsessis.Persistence.Layout
 
 			try
 			{
-				return await StorageKeyOperations.CopyAsync(_storage, source, SlotVersionNames.BuildKey(slot, to), cancellation);
+				if (await StorageKeyOperations.CopyAsync(_storage, source, SlotVersionNames.BuildKey(slot, to), cancellation) == false)
+					return false;
+
+				await _metadata.CopyAsync(slot, from, to, cancellation);
+				return true;
 			}
 			finally
 			{
@@ -218,8 +234,12 @@ namespace Saesentsessis.Persistence.Layout
 
 			try
 			{
-				return await StorageKeyOperations.MoveAsync(_storage, SlotVersionNames.BuildKey(slot, from),
-					SlotVersionNames.BuildKey(slot, to), cancellation);
+				if (await StorageKeyOperations.MoveAsync(_storage, SlotVersionNames.BuildKey(slot, from),
+						SlotVersionNames.BuildKey(slot, to), cancellation) == false)
+					return false;
+
+				await _metadata.RenameAsync(slot, from, to, cancellation);
+				return true;
 			}
 			finally
 			{
@@ -250,20 +270,28 @@ namespace Saesentsessis.Persistence.Layout
 			if (read.Found == false)
 				throw new InvalidOperationException($"No version '{version}' found for slot '{slot}'.");
 
+			var metadata = default(StorageReadResult);
+
 			try
 			{
 				EnvelopeCodec.ValidateChecksum(read.Data.AsReadOnlySpan());
+				metadata = await _metadata.ReadForRestoreAsync(slot, version, cancellation);
 
 				// keepPreviousAs may name the restored version itself: its bytes are already read, so that
 				// swaps the live save and the version.
+				var kept = false;
+
 				if (keepPreviousAs == null)
 					await _storage.WriteAsync(slot, read.Data, cancellation);
 				else
-					await StorageKeyOperations.WriteKeepingPreviousAsync(_storage, slot, read.Data,
+					kept = await StorageKeyOperations.WriteKeepingPreviousAsync(_storage, slot, read.Data,
 						SlotVersionNames.BuildKey(slot, keepPreviousAs), cancellation);
+
+				await _metadata.FinishRestoreAsync(slot, metadata, kept ? keepPreviousAs : null, cancellation);
 			}
 			finally
 			{
+				metadata.Dispose();
 				read.Dispose();
 				_versions.Forget(slot);
 			}
@@ -277,6 +305,7 @@ namespace Saesentsessis.Persistence.Layout
 			try
 			{
 				await _storage.DeleteAsync(SlotVersionNames.BuildKey(slot, version), cancellation);
+				await _metadata.DeleteVersionAsync(slot, version, cancellation);
 			}
 			finally
 			{
@@ -285,6 +314,16 @@ namespace Saesentsessis.Persistence.Layout
 		}
 
 		#endregion
+
+		/// <inheritdoc />
+		public TaskType CommitMetadataAsync(string slot, NativeArray<byte> metadata, string keptAs,
+			CancellationToken cancellation = default)
+			=> _metadata.CommitAsync(slot, metadata, keptAs, cancellation);
+
+		/// <inheritdoc />
+		public SlotMetadataTask ReadMetadataAsync(string slot, string version, Allocator allocator, bool verify,
+			CancellationToken cancellation = default)
+			=> SlotMetadataFiles.ReadAsync(_storage, slot, version, allocator, verify, cancellation);
 
 		/// <inheritdoc />
 		/// <remarks>
@@ -427,6 +466,7 @@ namespace Saesentsessis.Persistence.Layout
 		public void Dispose()
 		{
 			_versions.Clear();
+			_metadata.Clear();
 			_storage?.Dispose();
 		}
 	}

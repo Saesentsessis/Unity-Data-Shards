@@ -17,12 +17,16 @@ using UnityEngine.Pool;
 using TaskType = Cysharp.Threading.Tasks.UniTask;
 using BoolTask = Cysharp.Threading.Tasks.UniTask<bool>;
 using IntTask = Cysharp.Threading.Tasks.UniTask<int>;
+using SlotMetadataTask = Cysharp.Threading.Tasks.UniTask<Saesentsessis.Persistence.Core.SlotMetadata>;
+using SaveResultTask = Cysharp.Threading.Tasks.UniTask<Saesentsessis.Persistence.SaveResult>;
 using LoadResultTask = Cysharp.Threading.Tasks.UniTask<System.Collections.Generic.IReadOnlyList<Saesentsessis.Persistence.Core.IDataShard>>;
 using ShardArrayTask = Cysharp.Threading.Tasks.UniTask<Saesentsessis.Persistence.Core.IDataShard[]>;
 #else
 using TaskType = System.Threading.Tasks.Task;
 using BoolTask = System.Threading.Tasks.Task<bool>;
 using IntTask = System.Threading.Tasks.Task<int>;
+using SlotMetadataTask = System.Threading.Tasks.Task<Saesentsessis.Persistence.Core.SlotMetadata>;
+using SaveResultTask = System.Threading.Tasks.Task<Saesentsessis.Persistence.SaveResult>;
 using LoadResultTask = System.Threading.Tasks.Task<System.Collections.Generic.IReadOnlyList<Saesentsessis.Persistence.Core.IDataShard>>;
 using ShardArrayTask = System.Threading.Tasks.Task<Saesentsessis.Persistence.Core.IDataShard[]>;
 #endif
@@ -103,36 +107,43 @@ namespace Saesentsessis.Persistence
 			EnsureSlotIsValid(slot);
 
 #if PERSISTENCE_HAS_UNITASK
-			return SaveCoreAsync(slot, shards, null, cancellation).AsUniTask();
+			return SaveCoreAsync(slot, shards, null, default, cancellation).AsUniTask();
 #else
-			return SaveCoreAsync(slot, shards, null, cancellation);
+			return SaveCoreAsync(slot, shards, null, default, cancellation);
 #endif
 		}
 
 		/// <summary>
-		/// <see cref="SaveAsync"/>, keeping the save the slot held before as the version
-		/// <paramref name="keepPreviousAs"/> (replacing that version). Returns whether there was a
-		/// previous save to keep.
+		/// <see cref="SaveAsync(string, IReadOnlyList{IDataShard}, CancellationToken)"/> with
+		/// <see cref="SaveOptions"/>: a metadata file for the save, and keeping the previous save as a version.
+		/// Returns whether a previous save was kept and whether the metadata step went through
+		/// (<see cref="SaveResult"/>). Once the shards are committed nothing fails the save: a metadata step that
+		/// fails after it is logged and reported in the result.
 		/// </summary>
-		/// <remarks>
-		/// Usually <see cref="SlotVersionNames.Previous"/>. Over <c>FileStorage</c> keeping it costs no extra
-		/// I/O (the file is renamed, not copied); see <see cref="IVersionedSaveLayout"/> for the rest.
-		/// </remarks>
-		/// <exception cref="NotSupportedException">The layout doesn't implement <see cref="IVersionedSaveLayout"/>.</exception>
-		public BoolTask SaveKeepingPreviousAsync(string slot, IReadOnlyList<IDataShard> shards, string keepPreviousAs,
+		/// <exception cref="NotSupportedException">
+		/// The options ask for something the layout can't do: metadata without <see cref="ISlotMetadataLayout"/>,
+		/// a kept version without <see cref="IVersionedSaveLayout"/> (both shipped layouts have both).
+		/// </exception>
+		public SaveResultTask SaveAsync(string slot, IReadOnlyList<IDataShard> shards, SaveOptions options,
 			CancellationToken cancellation = default)
 		{
 			EnsureSlotIsValid(slot);
-			SlotVersionNames.ThrowIfInvalid(keepPreviousAs, nameof(keepPreviousAs));
-			RequireVersions();
 
-			return SaveCoreAsync(slot, shards, keepPreviousAs, cancellation);
+			if (options.KeepPreviousAs != null)
+			{
+				SlotVersionNames.ThrowIfInvalid(options.KeepPreviousAs, nameof(options));
+				RequireVersions();
+			}
+
+			if (options.Metadata.IsEmpty == false)
+				RequireMetadata();
+
+			return SaveCoreAsync(slot, shards, options.KeepPreviousAs, options.Metadata, cancellation);
 		}
 
-		private async BoolTask SaveCoreAsync(string slot, IReadOnlyList<IDataShard> shards, string keepPreviousAs,
-			CancellationToken cancellation)
+		private async SaveResultTask SaveCoreAsync(string slot, IReadOnlyList<IDataShard> shards, string keepPreviousAs,
+			ReadOnlyMemory<byte> metadata, CancellationToken cancellation)
 		{
-
 			var count = shards.Count;
 
 			// Counted only once nothing above can throw: an operation that enters must reach the
@@ -146,6 +157,12 @@ namespace Saesentsessis.Persistence
 			var envelope = default(SaveEnvelope);
 			var releaseEnvelope = false;
 			bool kept;
+			var metadataSaved = true;
+
+			// The metadata bytes reach the layout as a native view over the caller's memory, pinned for the
+			// save: no copy. Taken inside the try, so a pin that throws still leaves the operation.
+			var pin = default(MemoryHandle);
+			var metadataView = default(NativeArray<byte>);
 
 			// Entering can fail — a cancelled wait, or the overlap detector refusing a second
 			// operation — and a gate that was never entered must not be exited: that would release
@@ -154,6 +171,15 @@ namespace Saesentsessis.Persistence
 
 			try
 			{
+				var metadataHash = 0UL;
+
+				if (metadata.IsEmpty == false)
+				{
+					pin = metadata.Pin();
+					metadataView = ViewOf(pin, metadata.Length);
+					metadataHash = EnvelopeCodec.Hash(metadata.Span);
+				}
+
 				await _slotGate.EnterAsync(slot, cancellation);
 				entered = true;
 
@@ -164,6 +190,10 @@ namespace Saesentsessis.Persistence
 
 				envelope = GetOrBuildEnvelope(slot, shards, out releaseEnvelope);
 				envelope.TimestampUtc = DateTime.UtcNow.Ticks;
+
+				// On this save's copy only: the cached envelope never carries a save's metadata reference.
+				envelope.MetadataLength = metadata.Length;
+				envelope.MetadataHash = metadataHash;
 				
 				kept = await _pipeline.SaveAsync(slot, keepPreviousAs, envelope, shards, snapshot, blobCount, cancellation);
 
@@ -173,11 +203,19 @@ namespace Saesentsessis.Persistence
 						shards[i].ClearDirty();
 
 				SetOrigin(slot, shards);
+
+				// The save is committed and its bookkeeping done. The metadata file follows; nothing here can
+				// make the save fail any more.
+				if (_pipeline.Metadata != null)
+					metadataSaved = await CommitMetadataAsync(_pipeline.Metadata, slot, metadataView, kept ? keepPreviousAs : null);
 			}
 			finally
 			{
 				if (snapshot.IsCreated)
 					snapshot.Dispose();
+
+				ReleaseView(metadataView);
+				pin.Dispose();
 
 				if (releaseEnvelope)
 					ReleaseEnvelope(envelope);
@@ -189,7 +227,28 @@ namespace Saesentsessis.Persistence
 				LeaveOperation();
 			}
 
-			return kept;
+			return new SaveResult(kept, metadataSaved);
+		}
+
+		/// <summary>
+		/// The metadata step after a committed save: without the caller's token (cancelling now would only
+		/// leave the file behind the save), and never throwing, since the save it follows is already on storage.
+		/// </summary>
+		private static async BoolTask CommitMetadataAsync(ISlotMetadataLayout layout, string slot, NativeArray<byte> metadata,
+			string keptAs)
+		{
+			try
+			{
+				await layout.CommitMetadataAsync(slot, metadata, keptAs, CancellationToken.None);
+				return true;
+			}
+			catch (Exception exception)
+			{
+				UnityEngine.Debug.LogWarning(
+					$"[SaveManager] Slot '{slot}' was saved, but its metadata file couldn't be updated; it reads as stale " +
+					$"until the next save. {exception.GetType().Name}: {exception.Message}");
+				return false;
+			}
 		}
 
 		public LoadResultTask LoadAsync(string slot, CancellationToken cancellation = default)
@@ -462,6 +521,77 @@ namespace Saesentsessis.Persistence
 			{
 				LeaveOperation();
 			}
+		}
+
+		/// <summary>
+		/// Reads the metadata file of the slot's live save (<paramref name="version"/> null) or of one of its
+		/// versions, written with <see cref="SaveOptions.Metadata"/>. With <paramref name="verify"/> (the
+		/// default), also checks that the file belongs to that save; that reads the save's envelope, which for
+		/// <c>SingleFileSaveLayout</c> is the whole save. A load screen listing many slots reads them with
+		/// <see cref="SaveSlotBrowser.ReadMetadataAsync"/> instead. Dispose the result.
+		/// </summary>
+		/// <exception cref="NotSupportedException">The layout doesn't implement <see cref="ISlotMetadataLayout"/>.</exception>
+		public SlotMetadataTask ReadMetadataAsync(string slot, string version = null, bool verify = true,
+			CancellationToken cancellation = default)
+		{
+			EnsureSlotIsValid(slot);
+
+			if (version != null)
+				SlotVersionNames.ThrowIfInvalid(version);
+
+			return ReadMetadataCoreAsync(RequireMetadata(), slot, version, verify, cancellation);
+		}
+
+		private async SlotMetadataTask ReadMetadataCoreAsync(ISlotMetadataLayout layout, string slot, string version, bool verify,
+			CancellationToken cancellation)
+		{
+			EnterOperation();
+
+			try
+			{
+				await _slotGate.EnterAsync(slot, cancellation);
+
+				try
+				{
+					return await layout.ReadMetadataAsync(slot, version, Allocator.Persistent, verify, cancellation);
+				}
+				finally
+				{
+					_slotGate.Exit(slot);
+				}
+			}
+			finally
+			{
+				LeaveOperation();
+			}
+		}
+
+		/// <summary>Whether the layout stores metadata files (<see cref="ISlotMetadataLayout"/>).</summary>
+		public bool SupportsMetadata => _pipeline.Metadata != null;
+
+		private ISlotMetadataLayout RequireMetadata()
+			=> _pipeline.Metadata ?? throw new NotSupportedException(
+				"[SaveManager] The layout doesn't implement ISlotMetadataLayout, so it can't store metadata files.");
+
+		// A native view over pinned managed memory: no copy. Released (its safety handle) after the save.
+		private static unsafe NativeArray<byte> ViewOf(System.Buffers.MemoryHandle pin, int length)
+		{
+			var view = Unity.Collections.LowLevel.Unsafe.NativeArrayUnsafeUtility.ConvertExistingDataToNativeArray<byte>(
+				pin.Pointer, length, Allocator.None);
+#if ENABLE_UNITY_COLLECTIONS_CHECKS
+			Unity.Collections.LowLevel.Unsafe.NativeArrayUnsafeUtility.SetAtomicSafetyHandle(ref view,
+				Unity.Collections.LowLevel.Unsafe.AtomicSafetyHandle.Create());
+#endif
+			return view;
+		}
+
+		private static void ReleaseView(NativeArray<byte> view)
+		{
+#if ENABLE_UNITY_COLLECTIONS_CHECKS
+			if (view.IsCreated)
+				Unity.Collections.LowLevel.Unsafe.AtomicSafetyHandle.Release(
+					Unity.Collections.LowLevel.Unsafe.NativeArrayUnsafeUtility.GetAtomicSafetyHandle(view));
+#endif
 		}
 
 		/// <summary>Whether the layout keeps versions (<see cref="IVersionedSaveLayout"/>).</summary>
@@ -893,6 +1023,9 @@ namespace Saesentsessis.Persistence
 			/// <summary>The layout's version capability, or null when it has none.</summary>
 			IVersionedSaveLayout Versions { get; }
 
+			/// <summary>The layout's metadata capability, or null when it has none.</summary>
+			ISlotMetadataLayout Metadata { get; }
+
 			void ValidateSlot(string slot);
 
 			/// <summary>Writes the save, keeping the previous one as <paramref name="keepPreviousAs"/> when given; returns whether one was kept.</summary>
@@ -921,6 +1054,7 @@ namespace Saesentsessis.Persistence
 			// Resolved once: the cast is a type test per save otherwise, and the answer cannot change.
 			private readonly IIncrementalSaveLayout _incremental;
 			private readonly IVersionedSaveLayout _versions;
+			private readonly ISlotMetadataLayout _metadata;
 
 			public UnmanagedPipeline(ISerializer serializer, ISaveLayout layout)
 			{
@@ -928,6 +1062,7 @@ namespace Saesentsessis.Persistence
 				_layout = layout;
 				_incremental = layout as IIncrementalSaveLayout;
 				_versions = layout as IVersionedSaveLayout;
+				_metadata = layout as ISlotMetadataLayout;
 
 				WarnIfIncrementalWithoutMembership(layout, layout.RequiresFullSnapshot);
 			}
@@ -937,6 +1072,8 @@ namespace Saesentsessis.Persistence
 			public IIncrementalSaveLayout Incremental => _incremental;
 
 			public IVersionedSaveLayout Versions => _versions;
+
+			public ISlotMetadataLayout Metadata => _metadata;
 
 			public void ValidateSlot(string slot) => _layout.ValidateSlot(slot);
 
@@ -1125,8 +1262,10 @@ namespace Saesentsessis.Persistence
 
 			public IIncrementalSaveLayout Incremental => _incremental;
 
-			// No managed layout keeps versions yet (no shipped implementation at all).
+			// No managed layout keeps versions or metadata yet (no shipped implementation at all).
 			public IVersionedSaveLayout Versions => null;
+
+			public ISlotMetadataLayout Metadata => null;
 
 			public void ValidateSlot(string slot) => SlotVersionNames.ThrowIfReservedSlot(slot);
 

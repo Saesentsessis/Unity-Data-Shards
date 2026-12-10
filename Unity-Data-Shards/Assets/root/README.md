@@ -151,11 +151,12 @@ postfix set (see [Listing slots](https://github.com/Saesentsessis/Unity-Data-Sha
 
 **Tools**
 
-| Type                 | Purpose                                                                             | Reference                                                                                                                                         |
-|----------------------|-------------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------|
-| `SaveSlotBrowser`    | Lists existing slots and reads their headers without loading them.                  | [Save Slot Browser](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/SaveSlotBrowser.md) |
-| Save Viewer          | Editor window that lists and decodes the slots of any backend.                      | [Save Viewer](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/SaveViewer.md)            |
-| `IStorageDescriptor` | Serializable recipes for storages, transforms and layouts, picked in the Inspector. | [Descriptors](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/Descriptors.md)           |
+| Type                  | Purpose                                                                             | Reference                                                                                                                                         |
+|-----------------------|-------------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------|
+| `SaveSlotBrowser`     | Lists existing slots and reads their headers without loading them.                  | [Save Slot Browser](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/SaveSlotBrowser.md) |
+| Save Viewer           | Editor window that lists and decodes the slots of any backend.                      | [Save Viewer](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/SaveViewer.md)            |
+| `IStorageDescriptor`  | Serializable recipes for storages, transforms and layouts, picked in the Inspector. | [Descriptors](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/Descriptors.md)           |
+| `ISlotMetadataLayout` | An optional file per save, in your own format, read without loading the save.       | [Slot Metadata](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/SlotMetadata.md)        |
 
 How it works inside: [Technical Deep Dive](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/TechnicalDeepDive.md). What each configuration costs:
 [Performance](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/Performance.md).

@@ -111,6 +111,7 @@ Cloud Save can't rename a file, so [slot versions](SlotVersions.md) are copies, 
 - **Each version is one of the player's 200 files.** A single-file slot with `old` and N backups uses N + 2. With
   `MultiFileSaveLayout` a version also keeps every shard file that changed after it.
 - The time of `old` in a listing costs one download per slot and session (the listing reports no modification times).
+- A save with a [metadata file](SlotMetadata.md) uses one more file, and so does each of its versions.
 
 ## Listing slots
 

@@ -6,21 +6,32 @@ using System.Runtime.InteropServices;
 namespace Saesentsessis.Persistence.Layout
 {
 	/// <summary>
-	/// Fixed 32-byte envelope header, written to disk verbatim — this layout IS the wire format.
+	/// Fixed 64-byte envelope header (format v5), written to disk verbatim — this layout IS the wire
+	/// format.
 	/// <code>
 	/// [Checksum:8][FormatVersion:4][Magic:4][TimestampUtc:8][TypeCount:4][RecordCount:4]
+	/// [MetadataHash:8][Sequence:8][MetadataLength:4][Flags:4][Reserved:8]
 	/// </code>
 	/// The checksum occupies the first 8 bytes and is therefore the only field outside the hashed
 	/// region; everything after it — version and magic included — is covered, so a flipped version
 	/// bit is caught rather than silently selecting a different decoder. Every field also lands on
 	/// its natural alignment, so a decoder reading an aligned buffer needs no unaligned loads.
+	/// <para>
+	/// Format v4 headers are the first 32 bytes only; the fields after them read as zero (no
+	/// metadata file). <see cref="Sequence"/>, <see cref="Flags"/> and <see cref="Reserved"/> are
+	/// written as zero and ignored on read, so a later release can give them a meaning without a
+	/// format version.
+	/// </para>
 	/// </summary>
 	[Serializable]
 	[StructLayout(LayoutKind.Sequential, Size = HeaderSize)]
 	internal struct SaveEnvelopeHeader
 	{
-		/// <summary>Wire size in bytes. Asserted against the runtime's own layout by the codec tests.</summary>
-		internal const int HeaderSize = 32;
+		/// <summary>Wire size in bytes since format v5. Asserted against the runtime's own layout by the codec tests.</summary>
+		internal const int HeaderSize = 64;
+
+		/// <summary>Wire size of a format v4 header: the fields up to <see cref="RecordCount"/>.</summary>
+		internal const int V4HeaderSize = 32;
 
 		/// <summary>
 		/// File-format marker, spelling <c>SHRD</c> in a little-endian hex dump. Validated before
@@ -43,6 +54,21 @@ namespace Saesentsessis.Persistence.Layout
 		public long TimestampUtc;
 		public int TypeCount;
 		public int RecordCount;
+
+		/// <summary>xxHash3-64 of the slot's metadata file (its bytes before any storage transform); 0 without one.</summary>
+		public ulong MetadataHash;
+
+		/// <summary>Reserved for a per-slot save counter; written as 0.</summary>
+		public ulong Sequence;
+
+		/// <summary>Length of the slot's metadata file in bytes; 0 means the save has none.</summary>
+		public int MetadataLength;
+
+		/// <summary>Reserved; written as 0.</summary>
+		public int Flags;
+
+		/// <summary>Reserved; written as 0.</summary>
+		public ulong Reserved;
 
 		/// <summary>
 		/// Builds a header for a new save. <see cref="TimestampUtc"/> is deliberately left at zero —
@@ -187,5 +213,27 @@ namespace Saesentsessis.Persistence.Layout
 			[MethodImpl(MethodImplOptions.AggressiveInlining)]
 			internal set => header.RecordCount = value;
 		}
+
+		/// <summary>
+		/// xxHash3-64 of the metadata file this save was written with (see <see cref="MetadataLength"/>);
+		/// 0 without one. Lets a reader tell whether the file still belongs to this save.
+		/// </summary>
+		public ulong MetadataHash
+		{
+			[MethodImpl(MethodImplOptions.AggressiveInlining)]
+			readonly get => header.MetadataHash;
+			[MethodImpl(MethodImplOptions.AggressiveInlining)]
+			internal set => header.MetadataHash = value;
+		}
+
+		/// <summary>Length in bytes of the metadata file this save was written with; 0 when it has none.</summary>
+		public int MetadataLength
+		{
+			[MethodImpl(MethodImplOptions.AggressiveInlining)]
+			readonly get => header.MetadataLength;
+			[MethodImpl(MethodImplOptions.AggressiveInlining)]
+			internal set => header.MetadataLength = value;
+		}
+
 	}
 }

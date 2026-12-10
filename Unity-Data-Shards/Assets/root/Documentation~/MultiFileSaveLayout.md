@@ -89,7 +89,7 @@ on storage for it, so the first save of that slot writes every shard. Load the s
 (shards from another slot, a loaded version, a list you wrapped yourself) is written whole, so a slot never keeps
 files that the saved shards don't match (see [Save Manager](SaveManager.md)).
 
-That first save also reads the slot's previous envelope (a small read: 32 bytes plus about 24 per shard) before
+That first save also reads the slot's previous envelope (a small read: 64 bytes plus about 24 per shard) before
 writing, so a "new game" written over an existing slot without loading it still deletes the old game's shard files
 afterwards. Only a previous envelope that can't be decoded leaves them; `DeleteAsync` removes those too (see below).
 

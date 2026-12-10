@@ -156,10 +156,20 @@ same format as the live save, so every reader of a save reads it too; move and c
 the slot's versions, and your `ISlotKeyMapper` should fold version keys into their slot
 (`SlotVersionNames.TryGetVersionKey`).
 
+### ISlotMetadataLayout
+
+Implement it to store a save's optional [metadata file](SlotMetadata.md). `SaveManager` calls `CommitMetadataAsync`
+after every save your `WriteAsync` committed: move `SlotVersionNames.MetadataKey(slot)` to `MetadataKey(slot, keptAs)`
+when the previous save was kept, then write the new file there, or remove it when the save has none. Move and copy
+`MetadataKey(slot, version)` along with your versions, and read files back in `ReadMetadataAsync`. The envelope already
+carries the file's hash and length, so a reader can check a file against its save. A failure in `CommitMetadataAsync`
+is logged and reported in `SaveResult`, never thrown to the caller of the save.
+
 ### Slot names
 
 `SaveManager` calls `ISaveLayout.ValidateSlot(slot)` on every operation. The default refuses the names
-`SlotVersionNames` reserves for versions (a last segment `old` or `backup_<tag>-<time>`); override it when your keys
+`SlotVersionNames` reserves for versions and their metadata files (a last segment `old`, `backup_<tag>-<time>`,
+`meta` or `meta_<version>`); override it when your keys
 have shapes of their own a slot name could collide with, and keep calling `SlotVersionNames.ThrowIfReservedSlot`.
 
 ### Managed layouts

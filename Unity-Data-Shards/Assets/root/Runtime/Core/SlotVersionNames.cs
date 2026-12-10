@@ -20,9 +20,14 @@ namespace Saesentsessis.Persistence.Core
 	/// without reading them.</item>
 	/// </list>
 	/// <para>
+	/// A save's optional metadata file (<see cref="MetadataKey"/>) sits beside it under
+	/// <c>slot/meta</c>, or <c>slot/meta_&lt;version&gt;</c> for a version.
+	/// </para>
+	/// <para>
 	/// <b>Reserved slot names.</b> Slot names may nest with <c>'/'</c>, so the slot <c>chapter/old</c>
 	/// and the previous version of the slot <c>chapter</c> would be the same key. A slot name whose last
-	/// segment (after a <c>'/'</c>) has either shape is therefore refused, ignoring letter case (a
+	/// segment (after a <c>'/'</c>) has either shape, or a metadata file's (<c>meta</c>,
+	/// <c>meta_&lt;version&gt;</c>), is therefore refused, ignoring letter case (a
 	/// case-insensitive file system would make <c>OLD</c> the same file), and always, whether or not the
 	/// game keeps versions, so turning backups on later never strands an existing slot. A slot with no
 	/// <c>'/'</c> may be called anything, <c>old</c> included.
@@ -38,6 +43,12 @@ namespace Saesentsessis.Persistence.Core
 
 		/// <summary>Longest backup tag, in characters.</summary>
 		public const int MaxTagLength = 32;
+
+		/// <summary>The last segment of the live save's metadata file: <c>slot/meta</c>.</summary>
+		public const string Metadata = "meta";
+
+		/// <summary>Starts the last segment of a version's metadata file: <c>slot/meta_&lt;version&gt;</c>.</summary>
+		public const string MetadataPrefix = "meta_";
 
 		// "yyyyMMdd-HHmmss"
 		private const int TimestampLength = 15;
@@ -142,12 +153,33 @@ namespace Saesentsessis.Persistence.Core
 			// Never [Conditional]: caller input.
 			if (slot != null && IsReservedSlot(slot.AsSpan()))
 				throw new ArgumentException(
-					$"[SlotVersionNames] Slot '{slot}' ends in a segment reserved for kept versions ('{Previous}', or " +
-					$"'{BackupPrefix}<tag>-<yyyyMMdd-HHmmss>'). Rename the slot's last segment.", nameof(slot));
+					$"[SlotVersionNames] Slot '{slot}' ends in a segment reserved for kept versions and metadata files ('{Previous}', " +
+					$"'{BackupPrefix}<tag>-<yyyyMMdd-HHmmss>', '{Metadata}' or '{MetadataPrefix}<version>', in any letter case). " +
+					"Rename the slot's last segment.", nameof(slot));
 		}
 
 		/// <summary>The storage key of <paramref name="version"/> of <paramref name="slot"/>: <c>slot/version</c>.</summary>
 		public static string BuildKey(string slot, string version) => string.Concat(slot, "/", version);
+
+		/// <summary>
+		/// The storage key of the metadata file of <paramref name="slot"/>'s live save (<paramref name="version"/>
+		/// null): <c>slot/meta</c>, or of one of its versions: <c>slot/meta_&lt;version&gt;</c>.
+		/// </summary>
+		public static string MetadataKey(string slot, string version = null)
+			=> version == null ? string.Concat(slot, "/", Metadata) : string.Concat(slot, "/", MetadataPrefix, version);
+
+		/// <summary>Whether <paramref name="key"/> is a metadata file of exactly <paramref name="slot"/> (live or a version's).</summary>
+		internal static bool IsMetadataKeyOf(string key, string slot)
+		{
+			if (key == null || key.Length <= slot.Length + 1 || key[slot.Length] != '/'
+				|| key.AsSpan(0, slot.Length).SequenceEqual(slot.AsSpan()) == false)
+				return false;
+
+			var segment = key.AsSpan(slot.Length + 1);
+
+			return segment.SequenceEqual(Metadata.AsSpan())
+				|| segment.Length > MetadataPrefix.Length && segment.StartsWith(MetadataPrefix.AsSpan()) && IsValid(segment[MetadataPrefix.Length..]);
+		}
 
 		/// <summary>
 		/// Splits <paramref name="storageKey"/> when it is a version key: its last segment has a version
@@ -171,12 +203,22 @@ namespace Saesentsessis.Persistence.Core
 
 		/// <summary>
 		/// The shape test behind reservation and key grouping: <c>old</c>, or
-		/// <c>backup_&lt;tag&gt;-&lt;8 digits&gt;-&lt;6 digits&gt;</c>, letters in any case, digits not checked
-		/// as a date.
+		/// <c>backup_&lt;tag&gt;-&lt;8 digits&gt;-&lt;6 digits&gt;</c>, or a metadata file's <c>meta</c> or
+		/// <c>meta_</c> followed by either; letters in any case, digits not checked as a date.
 		/// </summary>
 		internal static bool IsReservedSegment(ReadOnlySpan<char> segment)
-			=> segment.Equals(Previous.AsSpan(), StringComparison.OrdinalIgnoreCase)
+		{
+			if (segment.Equals(Metadata.AsSpan(), StringComparison.OrdinalIgnoreCase))
+				return true;
+
+			// A version's metadata file: "meta_" followed by a version shape.
+			if (segment.Length > MetadataPrefix.Length
+				&& segment[..MetadataPrefix.Length].Equals(MetadataPrefix.AsSpan(), StringComparison.OrdinalIgnoreCase))
+				segment = segment[MetadataPrefix.Length..];
+
+			return segment.Equals(Previous.AsSpan(), StringComparison.OrdinalIgnoreCase)
 				|| MatchesBackupShape(segment, ignoreCase: true, out _);
+		}
 
 		private static bool MatchesBackupShape(ReadOnlySpan<char> name, bool ignoreCase, out int tagLength)
 		{

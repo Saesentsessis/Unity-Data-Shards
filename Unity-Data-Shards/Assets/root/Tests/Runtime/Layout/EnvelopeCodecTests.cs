@@ -10,7 +10,7 @@ namespace Saesentsessis.Persistence.Tests
 {
 	public class CodecTests
 	{
-		// Field offsets inside the 32-byte header (unchanged from v4 to v5). Hardcoded on purpose: these ARE the wire
+		// Field offsets inside the header (the first 32 bytes are unchanged from v4 to v5, whose header is 64). Hardcoded on purpose: these ARE the wire
 		// format, so a test that derived them from the struct could never catch it shifting.
 		private const int VersionOffset = 8;
 		private const int MagicOffset = 12;
@@ -82,7 +82,7 @@ namespace Saesentsessis.Persistence.Tests
 			// layout IS the format. If Mono/IL2CPP ever disagreed with this, saves written by one
 			// would be unreadable by the other — so pin both sizes down explicitly.
 			Assert.AreEqual(24, UnsafeUtility.SizeOf<ShardRecord>(), "ShardRecord must stay 24 bytes on the wire (format v5).");
-			Assert.AreEqual(32, UnsafeUtility.SizeOf<SaveEnvelopeHeader>(), "The envelope header must stay 32 bytes.");
+			Assert.AreEqual(64, UnsafeUtility.SizeOf<SaveEnvelopeHeader>(), "The envelope header must stay 64 bytes (format v5).");
 		}
 
 		[Test]
@@ -173,17 +173,25 @@ namespace Saesentsessis.Persistence.Tests
 				"A version that doesn't match its record stride must never decode silently and completely.");
 		}
 
-		/// <summary>The same envelope in format v4: version 4 and each record's generation dropped.</summary>
+		/// <summary>
+		/// The same envelope in format v4: version 4, the 32-byte header (v5's fields from offset 32 dropped),
+		/// and each record's generation dropped.
+		/// </summary>
 		private static byte[] ToV4(byte[] v5, in SaveEnvelope envelope)
 		{
-			var recordsStart = v5.Length - envelope.RecordCount * 24;
-			var v4 = new byte[recordsStart + envelope.RecordCount * 20];
+			const int v4Header = 32;
+			const int v5Header = 64;
 
-			Array.Copy(v5, v4, recordsStart);
+			var recordsStart = v5.Length - envelope.RecordCount * 24;
+			var typeTable = recordsStart - v5Header;
+			var v4 = new byte[v4Header + typeTable + envelope.RecordCount * 20];
+
+			Array.Copy(v5, v4, v4Header);
+			Array.Copy(v5, v5Header, v4, v4Header, typeTable);
 			BinaryPrimitives.WriteInt32LittleEndian(v4.AsSpan(VersionOffset), 4);
 
 			for (var i = 0; i < envelope.RecordCount; i++)
-				Array.Copy(v5, recordsStart + i * 24, v4, recordsStart + i * 20, 20);
+				Array.Copy(v5, recordsStart + i * 24, v4, v4Header + typeTable + i * 20, 20);
 
 			return v4;
 		}
@@ -211,11 +219,11 @@ namespace Saesentsessis.Persistence.Tests
 			var bytes = Encode(envelope);
 
 			// Header only: Write must early-out of the record block without emitting anything.
-			Assert.AreEqual(32, bytes.Length);
+			Assert.AreEqual(64, bytes.Length);
 
 			var decoded = EnvelopeCodec.Read(bytes, out var consumed);
 
-			Assert.AreEqual(32, consumed);
+			Assert.AreEqual(64, consumed);
 			Assert.AreEqual(0, decoded.TypeCount);
 			Assert.AreEqual(0, decoded.RecordCount);
 		}

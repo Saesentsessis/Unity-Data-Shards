@@ -9,9 +9,11 @@ using UnityEngine.Pool;
 #if PERSISTENCE_HAS_UNITASK
 using IntTask = Cysharp.Threading.Tasks.UniTask<int>;
 using SlotHeaderTask = Cysharp.Threading.Tasks.UniTask<Saesentsessis.Persistence.SaveSlotHeader>;
+using SlotMetadataTask = Cysharp.Threading.Tasks.UniTask<Saesentsessis.Persistence.Core.SlotMetadata>;
 #else
 using IntTask = System.Threading.Tasks.Task<int>;
 using SlotHeaderTask = System.Threading.Tasks.Task<Saesentsessis.Persistence.SaveSlotHeader>;
+using SlotMetadataTask = System.Threading.Tasks.Task<Saesentsessis.Persistence.Core.SlotMetadata>;
 #endif
 
 namespace Saesentsessis.Persistence
@@ -145,6 +147,7 @@ namespace Saesentsessis.Persistence
 			string slotName = null;
 			long totalBytes = 0;
 			long modifiedTicks = 0;
+			long metadataBytes = -1;
 			var keyCount = 0;
 
 			for (var i = 0; i < keys.Count; i++)
@@ -165,7 +168,7 @@ namespace Saesentsessis.Persistence
 				{
 					if (slotName != null)
 					{
-						destination.Add(new SaveSlotInfo(slotName, totalBytes, modifiedTicks, keyCount));
+						destination.Add(new SaveSlotInfo(slotName, totalBytes, modifiedTicks, keyCount, metadataBytes));
 						added++;
 					}
 
@@ -178,11 +181,18 @@ namespace Saesentsessis.Persistence
 
 					totalBytes = 0;
 					modifiedTicks = 0;
+					metadataBytes = -1;
 					keyCount = 0;
 				}
 
 				totalBytes += info.Size;
 				keyCount++;
+
+				// The live save's metadata file: exactly "<slot>/meta".
+				if (key.Length == slot.Length + 1 + SlotVersionNames.Metadata.Length
+					&& key.EndsWith(SlotVersionNames.Metadata.AsSpan(), StringComparison.Ordinal)
+					&& key[slot.Length] == '/')
+					metadataBytes = info.Size;
 
 				if (info.ModifiedUtcTicks > modifiedTicks)
 					modifiedTicks = info.ModifiedUtcTicks;
@@ -191,8 +201,27 @@ namespace Saesentsessis.Persistence
 			if (slotName == null)
 				return added;
 
-			destination.Add(new SaveSlotInfo(slotName, totalBytes, modifiedTicks, keyCount));
+			destination.Add(new SaveSlotInfo(slotName, totalBytes, modifiedTicks, keyCount, metadataBytes));
 			return added + 1;
+		}
+
+		/// <summary>
+		/// Reads the metadata file of a slot's live save (<paramref name="version"/> null) or of one of its
+		/// versions: the cheap way for a load screen to show what a save holds, since nothing else of the save
+		/// is read. <see cref="SaveSlotInfo.HasMetadata"/> says from the listing whether there is one. With
+		/// <paramref name="verify"/>, also checks the file belongs to its save, which reads the save's envelope
+		/// (the whole save for single-file). Dispose the result.
+		/// </summary>
+		public SlotMetadataTask ReadMetadataAsync(string slot, string version = null, bool verify = false,
+			CancellationToken cancellation = default)
+		{
+			if (string.IsNullOrEmpty(slot))
+				throw new ArgumentNullException(nameof(slot));
+
+			if (version != null)
+				SlotVersionNames.ThrowIfInvalid(version);
+
+			return SlotMetadataFiles.ReadAsync(_storage, slot, version, Allocator.Persistent, verify, cancellation);
 		}
 
 		/// <summary>
@@ -262,7 +291,7 @@ namespace Saesentsessis.Persistence
 				var envelope = EnvelopeCodec.Read(span, out _);
 
 				return new SaveSlotHeader(SaveSlotStatus.Ok, envelope.FormatVersion, envelope.TimestampUtc,
-					envelope.TypeCount, envelope.RecordCount, envelope.Checksum);
+					envelope.TypeCount, envelope.RecordCount, envelope.Checksum, envelope.MetadataLength);
 			}
 			catch (SaveCorruptedException exception)
 			{

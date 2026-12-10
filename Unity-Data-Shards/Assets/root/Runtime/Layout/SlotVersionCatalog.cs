@@ -233,7 +233,7 @@ namespace Saesentsessis.Persistence.Layout
 		{
 			var span = data.AsReadOnlySpan();
 
-			if (span.Length < SaveEnvelopeHeader.HeaderSize)
+			if (span.Length < SaveEnvelopeHeader.V4HeaderSize)
 				return 0;
 
 			span.ParseEnvelopeHeader(out var header);

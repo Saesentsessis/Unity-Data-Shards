@@ -55,7 +55,7 @@ namespace Saesentsessis.Persistence.Tests
 			using var manager = CreateManager("multi-file", new MemoryStorage());
 
 			await manager.SaveAsync(Slot, Shards((A, 1), (B, 1)));
-			await manager.SaveKeepingPreviousAsync(Slot, Shards((A, 2), (B, 2)), Old);
+			await manager.SaveAsync(Slot, Shards((A, 2), (B, 2)), new SaveOptions(keepPreviousAs: Old));
 
 			await manager.LoadAsync(Slot);
 			var version = await manager.LoadVersionAsync(Slot, Old);
@@ -143,7 +143,7 @@ namespace Saesentsessis.Persistence.Tests
 
 			await manager.SaveAsync(Slot, store);
 			Change(store, A, 2);
-			await manager.SaveKeepingPreviousAsync(Slot, store, Old);
+			await manager.SaveAsync(Slot, store, new SaveOptions(keepPreviousAs: Old));
 
 			// The copy into "old" succeeds, the new envelope's write fails.
 			Change(store, A, 3);
@@ -151,7 +151,7 @@ namespace Saesentsessis.Persistence.Tests
 
 			try
 			{
-				await manager.SaveKeepingPreviousAsync(Slot, store, Old);
+				await manager.SaveAsync(Slot, store, new SaveOptions(keepPreviousAs: Old));
 				Assert.Fail("The injected failure didn't surface.");
 			}
 			catch (InjectedStorageFaultException)
@@ -298,7 +298,7 @@ namespace Saesentsessis.Persistence.Tests
 			using var manager = CreateManager(layout, storage);
 
 			await manager.SaveAsync(Slot, Shards((A, 1), (B, 1)));
-			await manager.SaveKeepingPreviousAsync(Slot, Shards((A, 2), (B, 2)), Old);
+			await manager.SaveAsync(Slot, Shards((A, 2), (B, 2)), new SaveOptions(keepPreviousAs: Old));
 			await manager.CopyToVersionAsync(Slot, Manual);
 			storage.Log.Clear();
 
@@ -325,7 +325,7 @@ namespace Saesentsessis.Persistence.Tests
 			using (var manager = CreateManager(layout, baseline))
 			{
 				await manager.SaveAsync(Slot, Shards((A, 1), (B, 1)));
-				await manager.SaveKeepingPreviousAsync(Slot, Shards((A, 2), (B, 2)), Old);
+				await manager.SaveAsync(Slot, Shards((A, 2), (B, 2)), new SaveOptions(keepPreviousAs: Old));
 				await manager.CopyToVersionAsync(Slot, Manual);
 			}
 
@@ -373,7 +373,7 @@ namespace Saesentsessis.Persistence.Tests
 			await manager.DeleteVersionAsync(Slot, Old);
 
 			// Another instance keeps the previous save; this one loads the result, then deletes "old".
-			await other.SaveKeepingPreviousAsync(Slot, Shards((A, 2), (B, 2)), Old);
+			await other.SaveAsync(Slot, Shards((A, 2), (B, 2)), new SaveOptions(keepPreviousAs: Old));
 			await manager.LoadAsync(Slot);
 			await manager.DeleteVersionAsync(Slot, Old);
 
@@ -387,9 +387,9 @@ namespace Saesentsessis.Persistence.Tests
 			using var manager = CreateManager(layout, new UnlistableStorage(new MemoryStorage()));
 
 			await manager.SaveAsync(Slot, Shards((A, 1)));
-			Assert.IsTrue(await manager.SaveKeepingPreviousAsync(Slot, Shards((A, 2)), Old), "old works anywhere");
+			Assert.IsTrue((await manager.SaveAsync(Slot, Shards((A, 2)), new SaveOptions(keepPreviousAs: Old))).KeptPrevious, "old works anywhere");
 
-			await AssertNotSupportedAsync(async () => await manager.SaveKeepingPreviousAsync(Slot, Shards((A, 3)), Manual));
+			await AssertNotSupportedAsync(async () => await manager.SaveAsync(Slot, Shards((A, 3)), new SaveOptions(keepPreviousAs: Manual)));
 			await AssertNotSupportedAsync(async () => await manager.CopyToVersionAsync(Slot, Manual));
 			await AssertNotSupportedAsync(async () => await manager.RenameVersionAsync(Slot, Old, Manual));
 			await AssertNotSupportedAsync(() => manager.RestoreVersionAsync(Slot, Old, Manual));

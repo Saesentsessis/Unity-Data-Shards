@@ -14,6 +14,7 @@ namespace Saesentsessis.Persistence.Layout
 	/// Fixed binary codec for <see cref="SaveEnvelope"/>, format v5 (v4 is still read):
 	/// <code>
 	/// [Checksum:8] | hashed region: [FormatVersion:4][Magic:4][TimestampUtc:8][TypeCount:4][RecordCount:4]
+	///   v5 only:    [MetadataHash:8][Sequence:8][MetadataLength:4][Flags:4][Reserved:8]   (64 bytes in all)
 	///   per type:   [nameLen:4][utf8 name][asmLen:4][utf8 asm][schemaVersion:4]
 	///   per record: [guid:16][typeIndex:4][generation:4]   (v5; one memcpy for the whole block)
 	///               [guid:16][typeIndex:4]                 (v4; generation reads as 0)
@@ -29,7 +30,7 @@ namespace Saesentsessis.Persistence.Layout
 	/// to a different decoder. Both counts live in the fixed header, which lets a decoder size and
 	/// bounds-check the entire body before parsing any of it.
 	/// <para>
-	/// <b>The format is little-endian only.</b> The 32-byte header and the record block are
+	/// <b>The format is little-endian only.</b> The 64-byte header and the record block are
 	/// transferred as raw struct memory, so their in-memory layout is the wire layout. Every Unity
 	/// target is little-endian; <see cref="AssertLittleEndian"/> fails loudly if that ever stops
 	/// being true rather than writing files nothing can read back. Variable-length fields (string
@@ -146,6 +147,13 @@ namespace Saesentsessis.Persistence.Layout
 			// version in its header, and writing it back as is would label v5 records as v4.
 			var header = envelope.Header;
 			header.FormatVersion = SaveEnvelope.CurrentFormatVersion;
+
+			// Reserved fields mean nothing yet, so they are written as zero even when an envelope decoded from
+			// a save carried something there: a later release that gives them a meaning must find zero, not
+			// whatever an older file held.
+			header.Sequence = 0;
+			header.Flags = 0;
+			header.Reserved = 0;
 			MemoryMarshal.Write(headerSpan, ref header);
 
 			writer.Advance(headerSize);
@@ -195,6 +203,15 @@ namespace Saesentsessis.Persistence.Layout
 					$"Unsupported envelope version {header.FormatVersion}: this version reads " +
 					$"{SaveEnvelope.OldestReadableFormatVersion} to {SaveEnvelope.CurrentFormatVersion}.",
 					SaveCorruptedExceptionReason.UnsupportedVersion);
+
+			if (data.Length < offset)
+				throw new SaveCorruptedException(
+					$"Envelope truncated: its {offset}-byte header needs more than the {data.Length} bytes present.",
+					SaveCorruptedExceptionReason.EnvelopeTruncated);
+
+			if (header.MetadataLength < 0)
+				throw new SaveCorruptedException($"Envelope metadata length {header.MetadataLength} is negative.",
+					SaveCorruptedExceptionReason.EnvelopeTruncated);
 
 			if ((uint)header.TypeCount > MaxCount)
 				throw new SaveCorruptedException($"Envelope type count {header.TypeCount} is out of range.",
@@ -263,6 +280,25 @@ namespace Saesentsessis.Persistence.Layout
 
 			bytesConsumed = offset;
 			return SaveEnvelope.Create(header, types, records);
+		}
+
+		/// <summary>xxHash3-64 of <paramref name="data"/>, as the metadata reference and multi-file shard files use it.</summary>
+		public static unsafe ulong Hash(ReadOnlySpan<byte> data)
+		{
+			// `fixed` yields a null pointer for empty spans; hash a valid dummy address with length 0
+			// to get the canonical empty-input hash instead.
+			if (data.IsEmpty)
+			{
+				byte zero = 0;
+				var empty = xxHash3.Hash64(&zero, 0);
+				return ((ulong)empty.y << 32) | empty.x;
+			}
+
+			fixed (byte* ptr = data)
+			{
+				var hash = xxHash3.Hash64(ptr, data.Length);
+				return ((ulong)hash.y << 32) | hash.x;
+			}
 		}
 
 		/// <summary>xxHash3-64 over the hashed region: everything past the checksum field.</summary>

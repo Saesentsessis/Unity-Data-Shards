@@ -79,7 +79,12 @@ namespace Saesentsessis.Persistence.Samples.Backups
 		/// Saves the slot, keeping <c>old</c> and making an automatic backup when one is due. Returns whether
 		/// a backup was made.
 		/// </summary>
-		public async BoolTask SaveAsync(string slot, IReadOnlyList<IDataShard> shards, CancellationToken cancellation = default)
+		/// <param name="metadata">
+		/// The save's metadata file (see <see cref="SaveOptions.Metadata"/>), for example what a load screen
+		/// shows. Kept versions carry theirs, so a backup list can show it too.
+		/// </param>
+		public async BoolTask SaveAsync(string slot, IReadOnlyList<IDataShard> shards, ReadOnlyMemory<byte> metadata = default,
+			CancellationToken cancellation = default)
 		{
 			var now = Now();
 
@@ -100,18 +105,18 @@ namespace Saesentsessis.Persistence.Samples.Backups
 					await PruneAsync(slot, backups, now, cancellation);
 				}
 
-				await _manager.SaveKeepingPreviousAsync(slot, shards, SlotVersionNames.Previous, cancellation);
+				await _manager.SaveAsync(slot, shards, new SaveOptions(metadata, SlotVersionNames.Previous), cancellation);
 			}
 			else if (due)
 			{
-				made = await _manager.SaveKeepingPreviousAsync(slot, shards, backup, cancellation);
+				made = (await _manager.SaveAsync(slot, shards, new SaveOptions(metadata, backup), cancellation)).KeptPrevious;
 
 				if (made)
 					await PruneAsync(slot, backups, now, cancellation);
 			}
 			else
 			{
-				await _manager.SaveAsync(slot, shards, cancellation);
+				await _manager.SaveAsync(slot, shards, new SaveOptions(metadata), cancellation);
 			}
 
 			return made;

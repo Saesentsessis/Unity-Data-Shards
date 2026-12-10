@@ -78,6 +78,7 @@ without knowing which layout wrote it (the [Save Viewer](SaveViewer.md) and
 ```text
 [Checksum:8] | hashed region:
   [FormatVersion:4][Magic:4 "SHRD"][TimestampUtc:8][TypeCount:4][RecordCount:4]
+  [MetadataHash:8][Sequence:8][MetadataLength:4][Flags:4][Reserved:8]   <- v5: a 64-byte header
   per type:   [nameLen:4][utf8 name][asmLen:4][utf8 asm][schemaVersion:4]
   per record: [guid:16][typeIndex:4][generation:4]   <- one memcpy for the whole block
   (single-file layouts append [ranges][payload] here)
@@ -89,7 +90,12 @@ The record's generation names the file a shard lives in, for layouts that never 
 generation 0. A release that only knows v4 refuses a v5 save as `UnsupportedVersion`: a save made by a newer version
 is reported as such, not as corrupted.
 
-- **Little-endian only.** The fixed 32-byte header and the record block are written as raw struct memory, so their
+The v5 header is 64 bytes; v4's is the first 32, and its later fields read as zero. `MetadataHash` and
+`MetadataLength` reference the save's [metadata file](SlotMetadata.md) (0 without one), so a reader can tell whether
+the file still belongs to the save. `Sequence`, `Flags` and `Reserved` are written as zero and ignored on read: room
+for later fields without a format version (a per-slot save counter is the planned use of `Sequence`).
+
+- **Little-endian only.** The fixed 64-byte header and the record block are written as raw struct memory, so their
   memory layout is the file layout. Every Unity target is little-endian; on a big-endian host the codec throws
   `PlatformNotSupportedException` rather than write files nothing can read back. Variable-length fields go through
   `BinaryPrimitives`. Every header field sits on its natural alignment.

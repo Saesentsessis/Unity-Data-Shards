@@ -127,7 +127,7 @@ namespace Saesentsessis.Persistence.Tests
 			await AssertThrowsAsync<ArgumentException>(() => manager.DeleteAsync("chapter/old"));
 
 			// A version name is checked as one.
-			await AssertThrowsAsync<ArgumentException>(() => manager.SaveKeepingPreviousAsync("chapter", Shards((A, 1)), "previous"));
+			await AssertThrowsAsync<ArgumentException>(() => manager.SaveAsync("chapter", Shards((A, 1)), new SaveOptions(keepPreviousAs: "previous")));
 		});
 
 		[UnityTest]
@@ -200,14 +200,14 @@ namespace Saesentsessis.Persistence.Tests
 		{
 			using var manager = CreateManager(layout, CreateStorage(storageKind));
 
-			Assert.IsFalse(await manager.SaveKeepingPreviousAsync(Slot, Shards((A, 1), (B, 1)), Old), "nothing to keep yet");
+			Assert.IsFalse((await manager.SaveAsync(Slot, Shards((A, 1), (B, 1)), new SaveOptions(keepPreviousAs: Old))).KeptPrevious, "nothing to keep yet");
 			Assert.AreEqual(Missing, await DescribeVersionAsync(manager, Old));
 
-			Assert.IsTrue(await manager.SaveKeepingPreviousAsync(Slot, Shards((A, 2), (B, 1)), Old));
+			Assert.IsTrue((await manager.SaveAsync(Slot, Shards((A, 2), (B, 1)), new SaveOptions(keepPreviousAs: Old))).KeptPrevious);
 			Assert.AreEqual("a=2 b=1", await DescribeAsync(manager));
 			Assert.AreEqual("a=1 b=1", await DescribeVersionAsync(manager, Old));
 
-			Assert.IsTrue(await manager.SaveKeepingPreviousAsync(Slot, Shards((A, 3), (C, 1)), Old));
+			Assert.IsTrue((await manager.SaveAsync(Slot, Shards((A, 3), (C, 1)), new SaveOptions(keepPreviousAs: Old))).KeptPrevious);
 			Assert.AreEqual("a=3 c=1", await DescribeAsync(manager));
 			Assert.AreEqual("a=2 b=1", await DescribeVersionAsync(manager, Old));
 
@@ -224,12 +224,12 @@ namespace Saesentsessis.Persistence.Tests
 			var before = DateTime.UtcNow.AddMinutes(-1);
 
 			await manager.SaveAsync(Slot, Shards((A, 1)));
-			await manager.SaveKeepingPreviousAsync(Slot, Shards((A, 2)), Old);
+			await manager.SaveAsync(Slot, Shards((A, 2)), new SaveOptions(keepPreviousAs: Old));
 			Assert.IsTrue(await manager.CopyToVersionAsync(Slot, Manual));
 
 			// Another slot's versions are not this slot's.
 			await manager.SaveAsync("hero2", Shards((A, 9)));
-			await manager.SaveKeepingPreviousAsync("hero2", Shards((A, 10)), Old);
+			await manager.SaveAsync("hero2", Shards((A, 10)), new SaveOptions(keepPreviousAs: Old));
 
 			var versions = new List<SlotVersionInfo>();
 			Assert.AreEqual(2, await manager.ListVersionsAsync(Slot, versions));
@@ -254,8 +254,8 @@ namespace Saesentsessis.Persistence.Tests
 
 			await manager.SaveAsync(Slot, Shards((A, 1), (B, 1)));
 			Assert.IsTrue(await manager.CopyToVersionAsync(Slot, Manual));
-			await manager.SaveKeepingPreviousAsync(Slot, Shards((A, 2), (B, 1)), Old);
-			await manager.SaveKeepingPreviousAsync(Slot, Shards((A, 3), (B, 2)), Old);
+			await manager.SaveAsync(Slot, Shards((A, 2), (B, 1)), new SaveOptions(keepPreviousAs: Old));
+			await manager.SaveAsync(Slot, Shards((A, 3), (B, 2)), new SaveOptions(keepPreviousAs: Old));
 
 			Assert.IsTrue(await manager.RenameVersionAsync(Slot, Old, Auto));
 			Assert.IsFalse(await manager.RenameVersionAsync(Slot, Old, Auto), "old was renamed away");
@@ -281,7 +281,7 @@ namespace Saesentsessis.Persistence.Tests
 			using var manager = CreateManager(layout, CreateStorage(storageKind));
 
 			await manager.SaveAsync(Slot, Shards((A, 1), (B, 1)));
-			await manager.SaveKeepingPreviousAsync(Slot, Shards((A, 2), (C, 1)), Old);
+			await manager.SaveAsync(Slot, Shards((A, 2), (C, 1)), new SaveOptions(keepPreviousAs: Old));
 
 			await manager.RestoreVersionAsync(Slot, Old);
 			Assert.AreEqual("a=1 b=1", await DescribeAsync(manager));
@@ -303,7 +303,7 @@ namespace Saesentsessis.Persistence.Tests
 			using var manager = CreateManager(layout, CreateStorage(storageKind));
 
 			await manager.SaveAsync(Slot, Shards((A, 1), (B, 1)));
-			await manager.SaveKeepingPreviousAsync(Slot, Shards((A, 2), (C, 1)), Old);
+			await manager.SaveAsync(Slot, Shards((A, 2), (C, 1)), new SaveOptions(keepPreviousAs: Old));
 
 			await manager.RestoreVersionAsync(Slot, Old, Old);
 			Assert.AreEqual("a=1 b=1", await DescribeAsync(manager));
@@ -326,7 +326,7 @@ namespace Saesentsessis.Persistence.Tests
 			using var manager = CreateManager(layout, storage);
 
 			await manager.SaveAsync(Slot, Shards((A, 1), (B, 1)));
-			await manager.SaveKeepingPreviousAsync(Slot, Shards((A, 2), (B, 1)), Old);
+			await manager.SaveAsync(Slot, Shards((A, 2), (B, 1)), new SaveOptions(keepPreviousAs: Old));
 
 			await AssertThrowsAsync<InvalidOperationException>(() => manager.RestoreVersionAsync(Slot, Manual));
 
@@ -353,7 +353,7 @@ namespace Saesentsessis.Persistence.Tests
 			using var manager = CreateManager(layout, storage);
 
 			await manager.SaveAsync(Slot, Shards((A, 1), (B, 1)));
-			await manager.SaveKeepingPreviousAsync(Slot, Shards((A, 2), (B, 2)), Old);
+			await manager.SaveAsync(Slot, Shards((A, 2), (B, 2)), new SaveOptions(keepPreviousAs: Old));
 			await manager.CopyToVersionAsync(Slot, Manual);
 			await manager.SaveAsync("other", Shards((C, 1)));
 
@@ -374,7 +374,7 @@ namespace Saesentsessis.Persistence.Tests
 			using var manager = CreateManager(layout, storage);
 
 			await manager.SaveAsync(Slot, Shards((A, 1)));
-			await manager.SaveKeepingPreviousAsync(Slot, Shards((A, 2)), Old);
+			await manager.SaveAsync(Slot, Shards((A, 2)), new SaveOptions(keepPreviousAs: Old));
 			await manager.CopyToVersionAsync(Slot, Manual);
 
 			ISlotKeyMapper mapper = layout == "multi-file" ? new MultiFileSaveLayout(storage) : new SingleFileSaveLayout(storage);
@@ -391,7 +391,7 @@ namespace Saesentsessis.Persistence.Tests
 			using var manager = new SaveManager(new UnityJsonSerializer(), new CapturingLayout());
 
 			Assert.IsFalse(manager.SupportsVersions);
-			Assert.Throws<NotSupportedException>(() => manager.SaveKeepingPreviousAsync(Slot, Shards((A, 1)), Old));
+			Assert.Throws<NotSupportedException>(() => manager.SaveAsync(Slot, Shards((A, 1)), new SaveOptions(keepPreviousAs: Old)));
 			Assert.Throws<NotSupportedException>(() => manager.LoadVersionAsync(Slot, Old));
 		}
 
@@ -410,11 +410,11 @@ namespace Saesentsessis.Persistence.Tests
 			Assert.AreEqual(3, ShardFileCount(storage));
 
 			Change(store, A, 2);
-			await manager.SaveKeepingPreviousAsync(Slot, store, Old);
+			await manager.SaveAsync(Slot, store, new SaveOptions(keepPreviousAs: Old));
 			Assert.AreEqual(4, ShardFileCount(storage), "old keeps A's first file; B and C are shared");
 
 			Change(store, B, 2);
-			await manager.SaveKeepingPreviousAsync(Slot, store, Old);
+			await manager.SaveAsync(Slot, store, new SaveOptions(keepPreviousAs: Old));
 			Assert.AreEqual(4, ShardFileCount(storage), "A's first file went with the version that named it");
 			Assert.AreEqual("a=2 b=1 c=1", await DescribeVersionAsync(manager, Old));
 
@@ -432,7 +432,7 @@ namespace Saesentsessis.Persistence.Tests
 
 			await manager.SaveAsync(Slot, store);
 			Change(store, A, 2);
-			await manager.SaveKeepingPreviousAsync(Slot, store, Old);
+			await manager.SaveAsync(Slot, store, new SaveOptions(keepPreviousAs: Old));
 
 			// Live is back at A's first generation, and the manual backup holds its second.
 			await manager.RestoreVersionAsync(Slot, Old, Manual);
@@ -456,7 +456,7 @@ namespace Saesentsessis.Persistence.Tests
 			{
 				await manager.SaveAsync(Slot, store);
 				Change(store, A, 2);
-				await manager.SaveKeepingPreviousAsync(Slot, store, Old);
+				await manager.SaveAsync(Slot, store, new SaveOptions(keepPreviousAs: Old));
 				await manager.CopyToVersionAsync(Slot, Manual);
 			}
 
@@ -493,7 +493,7 @@ namespace Saesentsessis.Persistence.Tests
 
 			await manager.SaveAsync(Slot, store);
 			Change(store, A, 2);
-			await manager.SaveKeepingPreviousAsync(Slot, store, Old);
+			await manager.SaveAsync(Slot, store, new SaveOptions(keepPreviousAs: Old));
 			await manager.RestoreVersionAsync(Slot, Old);
 
 			// The game ignores the restore and saves what it had in memory: all of it, not a mix.
@@ -515,7 +515,7 @@ namespace Saesentsessis.Persistence.Tests
 			using (var manager = CreateManager(layout, baseline))
 			{
 				await manager.SaveAsync(Slot, Shards((A, 1), (B, 1)));
-				await manager.SaveKeepingPreviousAsync(Slot, Shards((A, 2), (B, 1)), Old);
+				await manager.SaveAsync(Slot, Shards((A, 2), (B, 1)), new SaveOptions(keepPreviousAs: Old));
 			}
 
 			var steps = await CountKeepingSaveStepsAsync(layout, baseline, movable);
@@ -532,7 +532,7 @@ namespace Saesentsessis.Persistence.Tests
 					faulty.Log.Clear();
 					faulty.CrashAfter(completed);
 
-					try { await manager.SaveKeepingPreviousAsync(Slot, Shards((A, 3), (C, 1)), Old); }
+					try { await manager.SaveAsync(Slot, Shards((A, 3), (C, 1)), new SaveOptions(keepPreviousAs: Old)); }
 					catch (InjectedStorageFaultException exception) when (exception.IsCrash) { }
 				}
 
@@ -545,7 +545,7 @@ namespace Saesentsessis.Persistence.Tests
 						failures.Append($"crash after {completed} of {steps}: live {live}, old {old}\n{faulty.DescribeLog()}\n");
 
 					// The next save cleans up whatever the crash left.
-					await manager.SaveKeepingPreviousAsync(Slot, Shards((A, 4), (C, 1)), Old);
+					await manager.SaveAsync(Slot, Shards((A, 4), (C, 1)), new SaveOptions(keepPreviousAs: Old));
 
 					if (await DescribeVersionAsync(manager, Old) != live)
 						failures.Append($"crash after {completed}: the next keeping save didn't keep {live}\n");
@@ -715,7 +715,7 @@ namespace Saesentsessis.Persistence.Tests
 			using var manager = CreateManager(layout, faulty);
 			await manager.LoadAsync(Slot);
 			faulty.Log.Clear();
-			await manager.SaveKeepingPreviousAsync(Slot, Shards((A, 3), (C, 1)), Old);
+			await manager.SaveAsync(Slot, Shards((A, 3), (C, 1)), new SaveOptions(keepPreviousAs: Old));
 			return faulty.Log.Count;
 		}
 

@@ -34,7 +34,13 @@ namespace Saesentsessis.Persistence.Tests
 
 			await manager.SaveAsync(Slot, Shards(First, Second));
 
-			CollectionAssert.AreEqual(new[] { "Write " + Slot }, Mutations(storage), storage.DescribeLog());
+			// The save itself is one write. A slot this layout doesn't know yet may have a metadata file an
+			// earlier save left, so its first save without metadata also deletes that once, after the commit.
+			CollectionAssert.AreEqual(new[] { "Write " + Slot, "Delete " + Slot + "/meta" }, Mutations(storage), storage.DescribeLog());
+
+			storage.Log.Clear();
+			await manager.SaveAsync(Slot, Shards(First, Second));
+			CollectionAssert.AreEqual(new[] { "Write " + Slot }, Mutations(storage), "then it is known: one write\n" + storage.DescribeLog());
 		});
 
 		[UnityTest]

@@ -49,6 +49,7 @@ The browser holds no state and owns nothing: it doesn't dispose the storage, and
 | `CanList`                                                 | Whether the storage implements `IListableStorage`. A wrapper such as `TransformStorage` reports true and may still fail when what it wraps can't list.      |
 | `PopulateAsync(IList<SaveSlotInfo>, CancellationToken)`   | Appends one entry per slot, ordered by slot name (ordinal), and returns how many it added. The list isn't cleared. Throws `NotSupportedException` when the storage can't list. |
 | `ReadHeaderAsync(string slot, CancellationToken)`         | Reads and decodes the slot's envelope header. Never throws except for cancellation and a null or empty slot: every failure is a `Status`.                   |
+| `ReadMetadataAsync(slot, version, verify, CancellationToken)` | Reads a save's [metadata file](SlotMetadata.md) without reading the save (unchecked by default; `verify` reads the save's envelope to check it). Dispose the result. |
 
 ### SaveSlotInfo
 
@@ -60,6 +61,8 @@ The browser holds no state and owns nothing: it doesn't dispose the storage, and
 | `ModifiedUtcTicks`  | The latest write time across the slot's keys, in UTC ticks; 0 when the storage doesn't know.                |
 | `HasModifiedTime`   | Whether `ModifiedUtcTicks` holds a usable time.                                                              |
 | `ModifiedUtc`       | `ModifiedUtcTicks` as a `DateTime`.                                                                          |
+| `HasMetadata`       | Whether the live save has a [metadata file](SlotMetadata.md), from the listing alone.                       |
+| `MetadataBytes`     | Its stored size, or -1 without one.                                                                          |
 
 ### SaveSlotHeader
 
@@ -75,6 +78,7 @@ Every field but `Status` means nothing unless `Status` is `Ok`.
 | `RecordCount`    | Number of shards in the save.                                                                               |
 | `TypeCount`      | Number of distinct shard types.                                                                             |
 | `Checksum`       | The envelope's stored xxHash3-64 checksum.                                                                  |
+| `MetadataLength` | Length of the [metadata file](SlotMetadata.md) the save was written with; 0 without one.                   |
 
 ### SaveSlotStatus
 

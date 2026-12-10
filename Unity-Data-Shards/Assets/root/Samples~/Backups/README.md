@@ -26,8 +26,9 @@ using Saesentsessis.Persistence.Samples.Backups;
 
 var saver = new BackupSaver(manager, BackupPolicy.Default);
 
-// Manual and quick saves leave a history.
-await saver.SaveAsync("world", store);
+// Manual and quick saves leave a history. A metadata file (what a load screen shows) is optional,
+// and every kept version carries its own.
+await saver.SaveAsync("world", store, summaryBytes);
 
 // A "Back up now" button.
 await saver.BackUpNowAsync("world");

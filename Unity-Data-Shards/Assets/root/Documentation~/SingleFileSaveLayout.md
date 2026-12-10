@@ -94,7 +94,7 @@ way `SaveManager` lays it out (header space reserved, blob offsets counted from 
 ```
 
 All integers are little-endian. Range offsets count from the start of the payload. The envelope is described in the
-[Technical Deep Dive](TechnicalDeepDive.md): a fixed 32-byte header, one entry per shard type (full name, assembly
+[Technical Deep Dive](TechnicalDeepDive.md): a fixed 64-byte header (32 in format v4), one entry per shard type (full name, assembly
 name, schema version) and a 24-byte record per shard (format v5; this layout leaves each record's generation at 0).
 
 Per shard, the file carries 48 bytes on top of the shard's own bytes: the 24-byte record and the 24-byte range. Per

@@ -677,7 +677,8 @@ namespace Saesentsessis.Persistence.Editor.SaveViewer
 			"Written (UTC)",
 			"Shards",
 			"Distinct types",
-			"Checksum"
+			"Checksum",
+			"Metadata file"
 		};
 
 		private static readonly int HeaderFieldCount = HeaderFieldNames.Length;
@@ -727,6 +728,7 @@ namespace Saesentsessis.Persistence.Editor.SaveViewer
 			_headerValues[2] = _selectedHeader.RecordCount.ToString();
 			_headerValues[3] = _selectedHeader.TypeCount.ToString();
 			_headerValues[4] = FormatChecksum(_selectedHeader.Checksum);
+			_headerValues[5] = _selectedHeader.MetadataLength > 0 ? FormatBytes(_selectedHeader.MetadataLength) : "none";
 		}
 
 		// Newest first, because "which save is current" is the question a viewer exists to answer;

@@ -11,12 +11,14 @@ using BoolTask = Cysharp.Threading.Tasks.UniTask<bool>;
 using IntTask = Cysharp.Threading.Tasks.UniTask<int>;
 using SaveLayoutTask = Cysharp.Threading.Tasks.UniTask<Saesentsessis.Persistence.Layout.SaveLayoutResult>;
 using EnvelopeFilesTask = Cysharp.Threading.Tasks.UniTask<Saesentsessis.Persistence.Layout.MultiFileSaveLayout.ShardFile[]>;
+using SlotMetadataTask = Cysharp.Threading.Tasks.UniTask<Saesentsessis.Persistence.Core.SlotMetadata>;
 #else
 using TaskType = System.Threading.Tasks.Task;
 using BoolTask = System.Threading.Tasks.Task<bool>;
 using IntTask = System.Threading.Tasks.Task<int>;
 using SaveLayoutTask = System.Threading.Tasks.Task<Saesentsessis.Persistence.Layout.SaveLayoutResult>;
 using EnvelopeFilesTask = System.Threading.Tasks.Task<Saesentsessis.Persistence.Layout.MultiFileSaveLayout.ShardFile[]>;
+using SlotMetadataTask = System.Threading.Tasks.Task<Saesentsessis.Persistence.Core.SlotMetadata>;
 #endif
 using Saesentsessis.Persistence.Buffers;
 using Saesentsessis.Persistence.Core;
@@ -76,7 +78,8 @@ namespace Saesentsessis.Persistence.Layout
 	/// a shard removed and later restored has no file left, and nothing about the shard itself says so.
 	/// </para>
 	/// </remarks>
-	public sealed class MultiFileSaveLayout : ISaveLayout, IIncrementalSaveLayout, ISlotKeyMapper, IVersionedSaveLayout
+	public sealed class MultiFileSaveLayout : ISaveLayout, IIncrementalSaveLayout, ISlotKeyMapper, IVersionedSaveLayout,
+		ISlotMetadataLayout
 	{
 		private const int HashPrefixSize = 8;
 
@@ -99,9 +102,12 @@ namespace Saesentsessis.Persistence.Layout
 
 		private readonly SlotVersionCatalog _catalog = new();
 
+		private readonly SlotMetadataFiles _metadata;
+
 		public MultiFileSaveLayout(IStorage storage)
 		{
 			_storage = storage ?? throw new ArgumentNullException(nameof(storage));
+			_metadata = new SlotMetadataFiles(_storage);
 		}
 
 		// Incremental by design: SaveManager passes only dirty blobs.
@@ -218,6 +224,7 @@ namespace Saesentsessis.Persistence.Layout
 				if (state.IsSwept == false)
 					await SweepAsync(slot, state);
 
+				// The metadata file follows in CommitMetadataAsync, which SaveManager calls next.
 				return kept;
 			}
 			catch when (committed == false)
@@ -299,6 +306,8 @@ namespace Saesentsessis.Persistence.Layout
 				if (isLive)
 					RememberMembership(slot, envelope);
 
+				_metadata.Observe(slot, isLive ? null : envelopeKey[(slot.Length + 1)..], envelope);
+
 				return result;
 			}
 			finally
@@ -335,6 +344,7 @@ namespace Saesentsessis.Persistence.Layout
 			// try to delete files that are already gone.
 			_slots.Remove(slot, out var state);
 			_catalog.Forget(slot);
+			_metadata.Forget(slot);
 
 			var keys = ListPool<StorageKeyInfo>.Get();
 
@@ -384,9 +394,11 @@ namespace Saesentsessis.Persistence.Layout
 						AddAll(files, await TryReadEnvelopeFilesAsync(key, cancellation));
 
 					await _storage.DeleteAsync(key, cancellation);
+					await _storage.DeleteAsync(SlotVersionNames.MetadataKey(slot, version), cancellation);
 				}
 
 				await _storage.DeleteAsync(slot, cancellation);
+				await _storage.DeleteAsync(SlotVersionNames.MetadataKey(slot), cancellation);
 
 				foreach (var file in files)
 					await _storage.DeleteAsync(BuildShardKey(slot, file.Id, file.Generation), cancellation);
@@ -445,6 +457,7 @@ namespace Saesentsessis.Persistence.Layout
 
 			_catalog.Forget(slot);
 			await ReplaceVersionAndCollectAsync(slot, state, to, files);
+			await _metadata.CopyAsync(slot, from, to, cancellation);
 			return true;
 		}
 
@@ -479,6 +492,7 @@ namespace Saesentsessis.Persistence.Layout
 			state.Versions.Remove(from);
 
 			await ReplaceVersionAndCollectAsync(slot, state, to, files);
+			await _metadata.RenameAsync(slot, from, to, cancellation);
 			return true;
 		}
 
@@ -515,10 +529,13 @@ namespace Saesentsessis.Persistence.Layout
 			var envelopeBuffer = new NativeListBufferWriter(EnvelopeCodec.MaxEncodedSize(restored.Envelope), Allocator.Persistent);
 			var previousLive = state.HasLive ? state.LiveFiles() : null;
 			var replaced = ListPool<ShardFile>.Get();
+			var metadata = default(StorageReadResult);
 			var kept = false;
 
 			try
 			{
+				metadata = await _metadata.ReadForRestoreAsync(slot, version, cancellation);
+
 				EncodeEnvelope(restored.Envelope, envelopeBuffer);
 
 				try
@@ -545,9 +562,11 @@ namespace Saesentsessis.Persistence.Layout
 					AddAll(replaced, previousLive);
 
 				await DeleteUnreferencedAsync(slot, state, replaced);
+				await _metadata.FinishRestoreAsync(slot, metadata, kept ? keepPreviousAs : null, cancellation);
 			}
 			finally
 			{
+				metadata.Dispose();
 				envelopeBuffer.Dispose();
 				ListPool<ShardFile>.Release(replaced);
 			}
@@ -570,6 +589,7 @@ namespace Saesentsessis.Persistence.Layout
 				: await TryReadEnvelopeFilesAsync(key, cancellation);
 
 			await _storage.DeleteAsync(key, cancellation);
+			await _metadata.DeleteVersionAsync(slot, version, cancellation);
 			_catalog.Forget(slot);
 			state.Versions.Remove(version);
 
@@ -588,6 +608,16 @@ namespace Saesentsessis.Persistence.Layout
 				ListPool<ShardFile>.Release(replaced);
 			}
 		}
+
+		/// <inheritdoc />
+		public TaskType CommitMetadataAsync(string slot, NativeArray<byte> metadata, string keptAs,
+			CancellationToken cancellation = default)
+			=> _metadata.CommitAsync(slot, metadata, keptAs, cancellation);
+
+		/// <inheritdoc />
+		public SlotMetadataTask ReadMetadataAsync(string slot, string version, Allocator allocator, bool verify,
+			CancellationToken cancellation = default)
+			=> SlotMetadataFiles.ReadAsync(_storage, slot, version, allocator, verify, cancellation);
 
 		/// <summary>Sets a version's files, adding the files it named before to <paramref name="replaced"/>.</summary>
 		private static void ReplaceVersion(SlotState state, string version, ShardFile[] files, List<ShardFile> replaced)
@@ -659,11 +689,15 @@ namespace Saesentsessis.Persistence.Layout
 				var read = await _storage.TryReadAsync(slot, Allocator.Persistent, cancellation);
 				state = new SlotState();
 
-				if (read.Found)
+				if (read.Found == false)
+					_metadata.ObserveNoSave(slot);
+				else
 				{
 					try
 					{
-						state.SetLive(DecodeEnvelope(read.Data));
+						var envelope = DecodeEnvelope(read.Data);
+						state.SetLive(envelope);
+						_metadata.Observe(slot, null, envelope);
 					}
 					catch (SaveCorruptedException)
 					{
@@ -706,6 +740,9 @@ namespace Saesentsessis.Persistence.Layout
 				_catalog.SetCanList(listed);
 
 				if (listed)
+					_metadata.ObserveListing(slot, keys);
+
+				if (listed)
 				{
 					foreach (var info in keys)
 					{
@@ -727,7 +764,7 @@ namespace Saesentsessis.Persistence.Layout
 
 				foreach (var version in versionNames)
 				{
-					var files = await TryReadEnvelopeFilesAsync(SlotVersionNames.BuildKey(slot, version), cancellation);
+					var files = await TryReadEnvelopeFilesAsync(SlotVersionNames.BuildKey(slot, version), cancellation, slot, version);
 
 					// Unlisted and missing: no such version. Listed and unreadable: kept, naming no files.
 					if (files != null || listed)
@@ -743,8 +780,13 @@ namespace Saesentsessis.Persistence.Layout
 			}
 		}
 
-		/// <summary>The files the envelope at <paramref name="key"/> names; null when it is missing or unreadable.</summary>
-		private async EnvelopeFilesTask TryReadEnvelopeFilesAsync(string key, CancellationToken cancellation)
+		/// <summary>
+		/// The files the envelope at <paramref name="key"/> names; null when it is missing or unreadable. With
+		/// <paramref name="slot"/> given, what the envelope says about its metadata file is recorded too
+		/// (<paramref name="version"/> null: the live save).
+		/// </summary>
+		private async EnvelopeFilesTask TryReadEnvelopeFilesAsync(string key, CancellationToken cancellation,
+			string slot = null, string version = null)
 		{
 			var read = await _storage.TryReadAsync(key, Allocator.Persistent, cancellation);
 
@@ -753,7 +795,12 @@ namespace Saesentsessis.Persistence.Layout
 
 			try
 			{
-				return FilesOf(DecodeEnvelope(read.Data));
+				var envelope = DecodeEnvelope(read.Data);
+
+				if (slot != null)
+					_metadata.Observe(slot, version, envelope);
+
+				return FilesOf(envelope);
 			}
 			catch (SaveCorruptedException)
 			{
@@ -1218,28 +1265,13 @@ namespace Saesentsessis.Persistence.Layout
 			});
 		}
 
-		private static unsafe ulong Hash(ReadOnlySpan<byte> data)
-		{
-			// `fixed` yields a null pointer for empty spans; hash a valid dummy address
-			// with length 0 to get the canonical empty-input hash instead.
-			if (data.IsEmpty)
-			{
-				byte zero = 0;
-				var empty = xxHash3.Hash64(&zero, 0);
-				return ((ulong)empty.y << 32) | empty.x;
-			}
-
-			fixed (byte* ptr = data)
-			{
-				var hash = xxHash3.Hash64(ptr, data.Length);
-				return ((ulong)hash.y << 32) | hash.x;
-			}
-		}
+		private static ulong Hash(ReadOnlySpan<byte> data) => EnvelopeCodec.Hash(data);
 
 		public void Dispose()
 		{
 			_slots.Clear();
 			_catalog.Clear();
+			_metadata.Clear();
 			_storage?.Dispose();
 		}
 

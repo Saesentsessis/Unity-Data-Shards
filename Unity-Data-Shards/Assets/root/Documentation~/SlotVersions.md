@@ -16,7 +16,7 @@ using Saesentsessis.Persistence;
 using Saesentsessis.Persistence.Core;
 
 // Save, keeping what the slot held before as "old".
-await manager.SaveKeepingPreviousAsync("hero", store, SlotVersionNames.Previous);
+await manager.SaveAsync("hero", store, new SaveOptions(keepPreviousAs: SlotVersionNames.Previous));
 
 // "Back up now": copy the live save to a dated backup, without saving.
 await manager.CopyToVersionAsync("hero", SlotVersionNames.Backup("manual", DateTime.UtcNow));
@@ -37,6 +37,8 @@ await manager.RestoreVersionAsync("hero", SlotVersionNames.Previous);
 - **Deleting a slot deletes its versions**, before the save itself: a crash part way leaves the save whole, never
   versions without a save (which the next game in that slot would take for its own).
 - **A plain `SaveAsync` leaves every version alone.**
+- **Each version carries its own [metadata file](SlotMetadata.md)**, when its save had one, so a backup list can show
+  what each backup holds.
 
 ## Version names
 
@@ -61,7 +63,7 @@ versions, so turning backups on later never strands a slot. A slot without `/` m
 | `SaveManager` member                                     | Description                                                                                                       |
 |----------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------|
 | `SupportsVersions`                                       | Whether the layout implements `IVersionedSaveLayout`. The other members throw `NotSupportedException` when not.   |
-| `SaveKeepingPreviousAsync(slot, shards, version, ct)`    | `SaveAsync`, keeping the previous save as `version` (replacing it). Returns whether there was one to keep.         |
+| `SaveAsync(slot, shards, new SaveOptions(keepPreviousAs: version), ct)` | Saves, keeping the previous save as `version` (replacing it). Returns whether there was one to keep. |
 | `LoadVersionAsync(slot, version, ct)`                    | Loads a version like `LoadAsync` loads the live save. `InvalidOperationException` when there is no such version.  |
 | `ListVersionsAsync(slot, destination, ct)`               | Appends a `SlotVersionInfo` per version (name, UTC time, size). Needs a storage that can list.                    |
 | `CopyToVersionAsync(slot, version, ct)`                  | Copies the live save to `version` without saving. False when the slot has no save.                                |
