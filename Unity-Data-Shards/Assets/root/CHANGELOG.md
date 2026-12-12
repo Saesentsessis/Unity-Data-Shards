@@ -30,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SaveManager.SaveAsync(slot, shards, SaveOptions, ...)`: a save's metadata file and the version to keep the previous save as; returns a `SaveResult` (`KeptPrevious`, `MetadataSaved`).
 - `IMovableStorage` (`MoveAsync`, `CopyAsync`, `WriteKeepingPreviousAsync`): moves and copies between keys inside the storage. `FileStorage` implements it with renames and on-disk copies, so keeping the previous save costs no extra I/O; `TransformStorage` moves stored bytes without running its chain. `StorageKeyOperations` falls back to a read and a write on any other storage.
 - `ISaveLayout.ValidateSlot(slot)`, a default interface member `SaveManager` calls on every operation.
+- **`SaveManager.DeleteLeftoversAsync()` removes files crashes left behind:** `FileStorage`'s `.tmp` files and `.bak` files beside their live file, and `MultiFileSaveLayout`'s shard files that no envelope, live or kept, names in slots that were never saved again. Each slot is cleaned like any other operation on it; a slot with an unreadable envelope is left alone. Without `ENABLE_PERSISTENCE_SAFE_CONCURRENCY` it throws while the manager has an operation in flight. New capabilities: `ICleanableStorage` (`FileStorage`, `TransformStorage`), `ICleanableSaveLayout` (both layouts), `StorageKeyOperations.DeleteLeftoversAsync`.
+- `FileStorage(rootDirectory, fileExtension, deleteLeftoversWhenListing)` and the descriptor field of the same name: every listing deletes the leftovers it walks past. Needs `ENABLE_PERSISTENCE_SAFE_CONCURRENCY` (`NotSupportedException` otherwise).
 - **Backups sample:** `BackupSaver` and `BackupPolicy`, a save policy on slot versions (each save can pass its metadata file along): the previous save kept as `old`, timed automatic backups (by default up to 4: one at most 2 hours old, the rest 12 hours apart), manual backups that are never pruned, and `LoadOrRestoreAsync`, which, when the live save fails its checks, restores `old` or else the newest backup that loads, and keeps the damaged save. Its tests ship in the sample and compile where the Test Framework is installed.
 - `NewtonsoftJsonSerializer.CreateDefaultSettings()`, `MigrationRegistry.Validate()`.
 - `ShardRecord.Generation`, `SaveEnvelope.OldestReadableFormatVersion`.
@@ -39,6 +41,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **`MultiFileSaveLayout` could keep a slot's old shard files when other shards were saved into it.** Loading slot B, then loading slot A and saving A's shards into B (same shard ids, same order) wrote only the dirty ones: B kept its own clean shards, so it loaded as a mix of both slots. Fixed by the shard-list rule under Changed.
+- **`MultiFileSaveLayout` could keep stale shards in a slot when one shard list was saved to two slots in turn.** Saving a list to slot A, then B, then changing a shard and saving to A and B again wrote only dirty shards to B; the save to A had already cleared the flag, so B kept the old shard. A list now counts as already stored only for the slot it was last loaded into or saved from; saving it to another slot writes it whole.
 - **Cancelling a `MultiFileSaveLayout` save after its commit made it report a failure.** The deletes of replaced files ran with the caller's token, so a committed save threw `OperationCanceledException` (or a storage error) and left its dirty flags set.
 - **`FileStorage` accepted an extension ending in `.tmp` or `.bak`**, the suffixes of its own temporary and backup files. With the extension `tmp`, the slot `a.tmp` was stored as `a.tmp.tmp`, the temporary file of every save to the slot `a`: one slot's save overwrote the other's, and a crash could restore one slot's data into the other. Such extensions now throw `InvalidPathException` from the constructor.
 - **A crash during a `MultiFileSaveLayout` save could load a mix of two saves.** Shard files were overwritten in place before the envelope, so a crash in between left the previous envelope over some new and some old shard files; each file's own checksum still matched, so the mix loaded without an error. Fixed by the copy-on-write keys above.
@@ -49,7 +52,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Documentation
 
 - **Added:** a Slot Metadata page, and a Slot Versions page (names, costs per layout and storage, Cloud Save limits, crash safety), a README feature entry, and version sections on the layout, `FileStorage`, `TransformStorage`, Cloud Save, custom layout and custom storage pages.
-- The README's credits list two more games that inspired the package.
 - The package's README shows the logo too: both READMEs link images and repository files by absolute GitHub URL and are now identical, so the Package Manager copy matches the GitHub page.
 
 

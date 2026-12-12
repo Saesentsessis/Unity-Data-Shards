@@ -33,14 +33,16 @@ namespace Saesentsessis.Persistence.Storage
 	/// <see cref="AsyncReadManager"/> straight into the target unmanaged buffer, so no
 	/// thread-pool thread is blocked on I/O and no managed intermediate exists.
 	/// </summary>
-	public sealed class FileStorage : IStorage, IListableStorage, IMovableStorage
+	public sealed class FileStorage : IStorage, IListableStorage, IMovableStorage, ICleanableStorage
 	{
 		private const string BackupSuffix = ".bak";
+		private const string TempSuffix = ".tmp";
 		private const string DefaultExtension = "save";
 
 		private readonly string _rootDirectory;
 		private readonly string _fileExtension;
 		private readonly IFileOperations _files;
+		private readonly bool _deleteLeftoversWhenListing;
 
 		// Resolving key -> full path (and the write's .tmp and .bak paths) once per key keeps the
 		// steady-state path allocation-free. Keys don't all live forever: MultiFileSaveLayout writes every
@@ -52,9 +54,13 @@ namespace Saesentsessis.Persistence.Storage
 		private readonly Dictionary<string, FilePaths> _pathCache = new();
 #endif
 
-		// The listing's name suffixes, built once: "<.extension>" and "<.extension>.bak".
+		// The listing's name suffixes, built once: "<.extension>", "<.extension>.bak" and "<.extension>.tmp", and the
+		// search patterns of the last two, so a clean-up's walk only returns the files it may delete.
 		private readonly string _suffix;
 		private readonly string _backupSuffix;
+		private readonly string _tempSuffix;
+		private readonly string _backupPattern;
+		private readonly string _tempPattern;
 
 		// The tmp/bak/final dance is a multi-step rename over fixed names derived from the key, and
 		// two writers — or a writer and a reader restoring a .bak — interleaving through it can lose
@@ -62,18 +68,43 @@ namespace Saesentsessis.Persistence.Storage
 		// path: a second FileStorage over the same directory names the same files, and a field on
 		// this instance could never coordinate with it. See StorageGate for when it compiles in.
 
-		public FileStorage(string rootDirectory = null, string fileExtension = null)
-			: this(rootDirectory, fileExtension, SystemFileOperations.Instance)
+		/// <param name="rootDirectory">The folder saves live in; empty means <c>Application.persistentDataPath</c>.</param>
+		/// <param name="fileExtension">Appended to every key; null means <c>save</c>.</param>
+		/// <param name="deleteLeftoversWhenListing">
+		/// Every listing (<see cref="PopulateAsync"/>, also the ones layouts take for their own clean-up) deletes
+		/// the leftovers it walks past, as <see cref="DeleteLeftoversAsync"/> does.
+		/// </param>
+		/// <exception cref="NotSupportedException">
+		/// <paramref name="deleteLeftoversWhenListing"/> without <c>ENABLE_PERSISTENCE_SAFE_CONCURRENCY</c>: only
+		/// the per-file locks it defines tell a leftover from a file a save is writing at that moment.
+		/// </exception>
+		public FileStorage(string rootDirectory = null, string fileExtension = null, bool deleteLeftoversWhenListing = false)
+			: this(rootDirectory, fileExtension, SystemFileOperations.Instance, deleteLeftoversWhenListing)
 		{
 		}
 
 		/// <summary>Tests pass their own <paramref name="files"/> to fail each step of a write or a delete.</summary>
-		internal FileStorage(string rootDirectory, string fileExtension, IFileOperations files)
+		internal FileStorage(string rootDirectory, string fileExtension, IFileOperations files, bool deleteLeftoversWhenListing = false)
 		{
+			// Checked on the define, not on whether the gates exist: the Editor always has them, and a flag
+			// that worked there would only fail in the player.
+#if !ENABLE_PERSISTENCE_SAFE_CONCURRENCY
+			if (deleteLeftoversWhenListing)
+				throw new NotSupportedException(
+					"[FileStorage] Deleting leftovers while listing needs ENABLE_PERSISTENCE_SAFE_CONCURRENCY " +
+					"(Tools/Saesentsessis/Persistence/Safe Concurrency): without its per-file locks, a listing could " +
+					"delete the .tmp file of a save that is being written. Call DeleteLeftoversAsync while nothing " +
+					"saves instead.");
+#endif
+
 			_files = files ?? throw new ArgumentNullException(nameof(files));
+			_deleteLeftoversWhenListing = deleteLeftoversWhenListing;
 			_fileExtension = ValidateExtension(fileExtension);
 			_suffix = "." + _fileExtension;
 			_backupSuffix = _suffix + BackupSuffix;
+			_tempSuffix = _suffix + TempSuffix;
+			_backupPattern = "*" + _backupSuffix;
+			_tempPattern = "*" + _tempSuffix;
 
 			// GetFullPath, not GetPathRoot: the root is the directory saves live in, and it is
 			// normally absolute (persistentDataPath is). GetFullPath also applies the platform's own
@@ -703,8 +734,8 @@ namespace Saesentsessis.Persistence.Storage
 			// this backend. `destination` is appended to from that thread; the caller is awaiting and
 			// must not touch the list until it completes, which is the same contract as WriteAsync's.
 			return PersistenceTask.RunOnThreadPool(
-				static state => Enumerate(state._rootDirectory, state._suffix, state._backupSuffix, state.destination),
-				(_rootDirectory, _suffix, _backupSuffix, destination),
+				static state => Enumerate(state.options, state.destination, out _),
+				(options: new ListingOptions(this, _deleteLeftoversWhenListing), destination),
 				cancellation);
 #endif
 		}
@@ -716,13 +747,132 @@ namespace Saesentsessis.Persistence.Storage
 
 			cancellation.ThrowIfCancellationRequested();
 
-			return Enumerate(_rootDirectory, _suffix, _backupSuffix, destination);
+			var added = Enumerate(new ListingOptions(this, _deleteLeftoversWhenListing), destination, out var deleted);
+
+			if (deleted > 0)
+				await Storage.WebGL.WebGLFileSystem.FlushAsync();
+
+			return added;
 		}
 #endif
 
-		private static int Enumerate(string rootDirectory, string suffix, string backupSuffix, IList<StorageKeyInfo> destination)
+		/// <inheritdoc />
+		/// <remarks>
+		/// <para>
+		/// Walks the root and deletes every <c>.tmp</c> file, and every <c>.bak</c> file whose key also has its
+		/// live file (a <c>.bak</c> alone is a save a crash interrupted, which reads restore, so it stays). A file
+		/// whose key's lock is held at that moment belongs to an operation in flight and is skipped.
+		/// </para>
+		/// <para>
+		/// The locks exist under <c>ENABLE_PERSISTENCE_SAFE_CONCURRENCY</c> and always in the Editor. In a player
+		/// without the define, call this only while nothing is written through any storage over this folder
+		/// (at startup, before the first save): a save in flight could lose its <c>.tmp</c> and fail.
+		/// </para>
+		/// </remarks>
+		public IntTask DeleteLeftoversAsync(CancellationToken cancellation = default)
 		{
+#if UNITY_WEBGL && !UNITY_EDITOR
+			return DeleteLeftoversWebGLAsync(cancellation);
+#else
+			return PersistenceTask.RunOnThreadPool(static options => DeleteLeftovers(options),
+				new ListingOptions(this, true), cancellation);
+#endif
+		}
+
+#if UNITY_WEBGL && !UNITY_EDITOR
+		private async IntTask DeleteLeftoversWebGLAsync(CancellationToken cancellation)
+		{
+			await Storage.WebGL.WebGLFileSystem.EnsureMountedAsync(_rootDirectory);
+
+			cancellation.ThrowIfCancellationRequested();
+
+			var deleted = DeleteLeftovers(new ListingOptions(this, true));
+
+			if (deleted > 0)
+				await Storage.WebGL.WebGLFileSystem.FlushAsync();
+
+			return deleted;
+		}
+#endif
+
+		private static int DeleteLeftovers(in ListingOptions options)
+		{
+			if (Directory.Exists(options.RootDirectory) == false)
+				return 0;
+
+			return DeleteMatching(options, options.TempPattern, options.TempSuffix)
+				+ DeleteMatching(options, options.BackupPattern, options.BackupSuffix);
+		}
+
+		// The file system filters by the pattern, so a walk returns (and allocates a path for) only the files
+		// that may be leftovers. Matched again by suffix: Windows' patterns also match longer extensions. A file is deleted
+		// as the walk passes it: removing an entry already returned is defined on every platform.
+		private static int DeleteMatching(in ListingOptions options, string pattern, string suffix)
+		{
+			var deleted = 0;
+
+			foreach (var path in Directory.EnumerateFiles(options.RootDirectory, pattern, SearchOption.AllDirectories))
+				if (path.EndsWith(suffix, StringComparison.Ordinal) && TryDeleteLeftover(options.Files, path, options.TempSuffix))
+					deleted++;
+
+			return deleted;
+		}
+
+		/// <summary>
+		/// Deletes <paramref name="path"/>, a <c>.tmp</c> or <c>.bak</c> file, when it is a leftover: its key's
+		/// lock is free, and for a <c>.bak</c>, the key's live file exists too. Returns whether it deleted it.
+		/// </summary>
+		/// <remarks>
+		/// Every write, move and delete holds the key's lock from the moment it creates a <c>.tmp</c> or
+		/// <c>.bak</c> until it has removed or renamed it, so one found with the lock free is left from an
+		/// operation that never finished. Taken without waiting: a busy lock means the file is in use now.
+		/// </remarks>
+		private static bool TryDeleteLeftover(IFileOperations files, string path, string tempSuffix)
+		{
+			var isTemp = path.EndsWith(tempSuffix, StringComparison.Ordinal);
+
+			// The key's live file: the path without its suffix (both are four characters long). A span: only a
+			// .bak needs it as a string, to ask whether the live file exists.
+			var live = path.AsSpan(0, path.Length - TempSuffix.Length);
+			var gate = StorageGate.Get(live);
+
+			if (gate.TryEnter() == false)
+				return false;
+
+			try
+			{
+				// Checked again under the lock: the walk saw the folder before it was taken.
+				if (files.FileExists(path) == false)
+					return false;
+
+				if (isTemp == false && files.FileExists(live.ToString()) == false)
+					return false;
+
+				files.Delete(path);
+				return true;
+			}
+			catch (IOException)
+			{
+				// Open elsewhere (another process): not this storage's to judge. The next clean-up tries again.
+				return false;
+			}
+			catch (UnauthorizedAccessException)
+			{
+				return false;
+			}
+			finally
+			{
+				gate.Exit();
+			}
+		}
+
+		private static int Enumerate(in ListingOptions options, IList<StorageKeyInfo> destination, out int deleted)
+		{
+			var rootDirectory = options.RootDirectory;
+			var suffix = options.Suffix;
+			var backupSuffix = options.BackupSuffix;
 			var directory = new DirectoryInfo(rootDirectory);
+			deleted = 0;
 
 			// A fresh install has no save folder. That is an empty listing, not a failure.
 			if (directory.Exists == false)
@@ -750,14 +900,25 @@ namespace Saesentsessis.Persistence.Storage
 				{
 					// A backup with no live file is a slot that crashed mid-write. TryReadAsync
 					// restores it transparently, so it is genuinely loadable — hiding it would make
-					// a save vanish at exactly the moment someone goes looking for it.
+					// a save vanish at exactly the moment someone goes looking for it. One beside its
+					// live file is a leftover.
 					if (File.Exists(file.FullName[..^BackupSuffix.Length]))
+					{
+						// Deleted as the walk passes it, like DeleteMatching.
+						if (options.DeleteLeftovers && TryDeleteLeftover(options.Files, file.FullName, options.TempSuffix))
+							deleted++;
+
 						continue;
+					}
 
 					suffixLength = backupSuffix.Length;
 				}
 				else
 				{
+					if (options.DeleteLeftovers && name.EndsWith(options.TempSuffix, StringComparison.Ordinal)
+						&& TryDeleteLeftover(options.Files, file.FullName, options.TempSuffix))
+						deleted++;
+
 					continue;
 				}
 
@@ -771,6 +932,31 @@ namespace Saesentsessis.Persistence.Storage
 			}
 
 			return added;
+		}
+
+		/// <summary>What a walk of the root needs, carried across the thread hop in one value.</summary>
+		private readonly struct ListingOptions
+		{
+			public readonly IFileOperations Files;
+			public readonly string RootDirectory;
+			public readonly string Suffix;
+			public readonly string BackupSuffix;
+			public readonly string TempSuffix;
+			public readonly string BackupPattern;
+			public readonly string TempPattern;
+			public readonly bool DeleteLeftovers;
+
+			public ListingOptions(FileStorage storage, bool deleteLeftovers)
+			{
+				Files = storage._files;
+				RootDirectory = storage._rootDirectory;
+				Suffix = storage._suffix;
+				BackupSuffix = storage._backupSuffix;
+				TempSuffix = storage._tempSuffix;
+				BackupPattern = storage._backupPattern;
+				TempPattern = storage._tempPattern;
+				DeleteLeftovers = deleteLeftovers;
+			}
 		}
 
 		/// <summary>
@@ -814,7 +1000,7 @@ namespace Saesentsessis.Persistence.Storage
 				return cached;
 			
 			var live = BuildPath(key);
-			var paths = new FilePaths(live, live + ".tmp", live + BackupSuffix);
+			var paths = new FilePaths(live, live + TempSuffix, live + BackupSuffix);
 			_pathCache[key] = paths;
 			return paths;
 		}

@@ -79,7 +79,7 @@ namespace Saesentsessis.Persistence.Layout
 	/// </para>
 	/// </remarks>
 	public sealed class MultiFileSaveLayout : ISaveLayout, IIncrementalSaveLayout, ISlotKeyMapper, IVersionedSaveLayout,
-		ISlotMetadataLayout
+		ISlotMetadataLayout, ICleanableSaveLayout
 	{
 		private const int HashPrefixSize = 8;
 
@@ -409,6 +409,265 @@ namespace Saesentsessis.Persistence.Layout
 				HashSetPool<string>.Release(versions);
 			}
 		}
+
+		#region Leftovers
+
+		/// <inheritdoc />
+		public IntTask DeleteStorageLeftoversAsync(CancellationToken cancellation = default)
+			=> StorageKeyOperations.DeleteLeftoversAsync(_storage, cancellation);
+
+		/// <inheritdoc />
+		/// <remarks>
+		/// Every slot with a shard file in the listing: a crash before a commit leaves the new files of the save
+		/// it interrupted, and one after it the files the commit replaced. A slot's first save in a session
+		/// sweeps them; a slot never saved again keeps them. None over a storage that can't list.
+		/// </remarks>
+		public async IntTask PopulateLeftoverSlotsAsync(IList<string> destination, CancellationToken cancellation = default)
+		{
+			if (destination == null)
+				throw new ArgumentNullException(nameof(destination));
+
+			var keys = ListPool<StorageKeyInfo>.Get();
+
+			try
+			{
+				return await TryListAsync(keys, cancellation) ? CollectShardSlots(keys, destination) : 0;
+			}
+			finally
+			{
+				ListPool<StorageKeyInfo>.Release(keys);
+			}
+		}
+
+		/// <summary>
+		/// Adds each slot that has a shard file in <paramref name="keys"/> once. Sorted first, so a slot's keys
+		/// are next to each other and a slot's name is cut out of a key only when it is new.
+		/// </summary>
+		private int CollectShardSlots(List<StorageKeyInfo> keys, IList<string> destination)
+		{
+			keys.Sort(KeyOrder.Instance);
+
+			var added = 0;
+			string previous = null;
+			var previousLength = 0;
+
+			foreach (var info in keys)
+			{
+				var key = info.Key;
+				var separator = key.LastIndexOf('/');
+
+				if (separator <= 0 || IsShardSegment(key.AsSpan(separator + 1)) == false)
+					continue;
+
+				if (previous != null && key.AsSpan(0, separator).SequenceEqual(previous.AsSpan(0, previousLength)))
+					continue;
+
+				previous = key;
+				previousLength = separator;
+
+				var slot = key.Substring(0, separator);
+
+				if (IsValidSlot(slot) == false)
+					continue;
+
+				destination.Add(slot);
+				added++;
+			}
+
+			return added;
+		}
+
+		/// <inheritdoc />
+		/// <remarks>
+		/// <para>
+		/// Lists the storage, reads the slot's envelope and every version's, and deletes each shard file of the
+		/// slot none of them names. What this instance remembers is not trusted for it: the envelopes on
+		/// storage decide. Only the records are read, not the type tables.
+		/// </para>
+		/// <para>
+		/// A slot with an envelope that is there but can't be read (damaged, or refused by a decryption
+		/// chain) is left alone: what it names can't be known, and its files may still matter to whoever
+		/// recovers it. None over a storage that can't list.
+		/// </para>
+		/// </remarks>
+		public async IntTask DeleteLeftoversAsync(string slot, CancellationToken cancellation = default)
+		{
+			ValidateSlot(slot);
+
+			var keys = ListPool<StorageKeyInfo>.Get();
+			var candidates = ListPool<string>.Get();
+			var envelopes = ListPool<string>.Get();
+			var referenced = HashSetPool<ShardFile>.Get();
+
+			try
+			{
+				if (await TryListAsync(keys, cancellation) == false)
+					return 0;
+
+				envelopes.Add(slot);
+
+				foreach (var info in keys)
+				{
+					if (IsShardKeyOf(info.Key, slot))
+						candidates.Add(info.Key);
+					else if (IsVersionEnvelopeKeyOf(info.Key, slot))
+						envelopes.Add(info.Key);
+				}
+
+				if (candidates.Count == 0)
+					return 0;
+
+				foreach (var envelope in envelopes)
+					if (await TryAddNamedFilesAsync(referenced, envelope, cancellation) == false)
+						return 0;
+
+				var deleted = 0;
+
+				foreach (var key in candidates)
+				{
+					// A key that doesn't parse is kept: deleting by mistake is the mistake that can't be undone.
+					if (TryParseShardFile(key, slot.Length + 1, out var file) == false || referenced.Contains(file))
+						continue;
+
+					await _storage.DeleteAsync(key, cancellation);
+					deleted++;
+				}
+
+				return deleted;
+			}
+			finally
+			{
+				ListPool<StorageKeyInfo>.Release(keys);
+				ListPool<string>.Release(candidates);
+				ListPool<string>.Release(envelopes);
+				HashSetPool<ShardFile>.Release(referenced);
+			}
+		}
+
+		// A key's folder that this layout could never have written a slot under (a reserved last segment):
+		// nothing of its own, so not cleaned.
+		private bool IsValidSlot(string slot)
+		{
+			try
+			{
+				ValidateSlot(slot);
+				return true;
+			}
+			catch (ArgumentException)
+			{
+				return false;
+			}
+		}
+
+		/// <summary>
+		/// Adds the files the envelope at <paramref name="key"/> names; true when it is missing too. False when
+		/// it exists but can't be read, so nothing of its slot may be deleted.
+		/// </summary>
+		private async BoolTask TryAddNamedFilesAsync(HashSet<ShardFile> destination, string key, CancellationToken cancellation)
+		{
+			StorageReadResult read;
+
+			try
+			{
+				read = await _storage.TryReadAsync(key, Allocator.Persistent, cancellation);
+			}
+			catch (OperationCanceledException)
+			{
+				throw;
+			}
+			catch (Exception)
+			{
+				// A decryption chain refusing it, an I/O error: unreadable, as far as this is concerned.
+				return false;
+			}
+
+			if (read.Found == false)
+				return true;
+
+			try
+			{
+				return TryAddRecordFiles(destination, read.Data);
+			}
+			finally
+			{
+				read.Dispose();
+			}
+		}
+
+		// Synchronous: spans can't live in async methods. Reads only the records (EnvelopeCodec.ReadRecordBlock),
+		// so nothing is allocated per envelope.
+		private static bool TryAddRecordFiles(HashSet<ShardFile> destination, NativeArray<byte> data)
+		{
+			try
+			{
+				var span = data.AsReadOnlySpan();
+				EnvelopeCodec.ValidateChecksum(span);
+
+				var block = EnvelopeCodec.ReadRecordBlock(span, out var count, out var isV4, out var consumed);
+
+				if (consumed != span.Length)
+					return false;
+
+				for (var i = 0; i < count; i++)
+				{
+					var record = EnvelopeCodec.RecordAt(block, i, isV4);
+					destination.Add(new ShardFile(record.Id, record.Generation));
+				}
+
+				return true;
+			}
+			catch (SaveCorruptedException)
+			{
+				return false;
+			}
+		}
+
+		/// <summary>
+		/// Inverts <see cref="BuildShardKey"/> for the segment of <paramref name="key"/> at <paramref name="start"/>:
+		/// the id's 32 hex digits in memory-byte order, and the optional <c>-</c> and 8-digit generation.
+		/// </summary>
+		private static unsafe bool TryParseShardFile(string key, int start, out ShardFile file)
+		{
+			file = default;
+			var segment = key.AsSpan(start);
+
+			if (IsShardSegment(segment) == false)
+				return false;
+
+			var id = default(SerializableGuid);
+			var bytes = (byte*)&id;
+
+			for (var i = 0; i < 16; i++)
+				bytes[i] = (byte)(HexValue(segment[2 * i]) << 4 | HexValue(segment[2 * i + 1]));
+
+			uint generation = 0;
+
+			if (segment.Length > IdHexLength)
+				for (var i = IdHexLength + 1; i < segment.Length; i++)
+					generation = generation << 4 | (uint)HexValue(segment[i]);
+
+			file = new ShardFile(id, generation);
+			return true;
+		}
+
+		// Only called on characters IsHex accepted.
+		private static int HexValue(char c) => c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10;
+
+		/// <summary>Whether <paramref name="key"/> is a version envelope of exactly this slot (not a metadata file); allocates nothing.</summary>
+		private static bool IsVersionEnvelopeKeyOf(string key, string slot)
+			=> SlotVersionNames.TryGetVersionKey(key.AsSpan(), out var owner, out var name)
+				&& owner.SequenceEqual(slot.AsSpan())
+				&& SlotVersionNames.IsValid(name);
+
+		/// <summary>Orders a listing by key, ordinally, so every key under one prefix is contiguous.</summary>
+		private sealed class KeyOrder : IComparer<StorageKeyInfo>
+		{
+			public static readonly KeyOrder Instance = new();
+
+			public int Compare(StorageKeyInfo x, StorageKeyInfo y) => string.CompareOrdinal(x.Key, y.Key);
+		}
+
+		#endregion
 
 		#region Versions
 

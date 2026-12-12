@@ -69,6 +69,28 @@ A crash at any step leaves a readable save: before step 2 the old file is untouc
 read finds no live file, restores `<file>.bak` and loads the previous save. A stale `.bak` or `.tmp` from an earlier
 crash never blocks a later write. `ExistsAsync` counts a `.bak` as a save, and `DeleteAsync` removes all three files.
 
+### Leftovers
+
+A crash while the `.tmp` is written leaves it beside the untouched save, and a crash right after step 3's rename
+leaves the old `.bak` beside the new file. Neither is ever read or listed, and the key's next write or delete removes
+them, but a key that is never written again (a dated backup, a shard file of a shard the game dropped) keeps them.
+
+`DeleteLeftoversAsync()` (`ICleanableStorage`) walks the root and deletes every `.tmp` file and every `.bak` whose live
+file exists; a `.bak` alone is a save a crash interrupted, which reads restore, so it stays. It returns how many files
+it deleted. A file whose key is locked at that moment belongs to an operation in flight and is skipped. Only files
+matching those two suffixes are returned by the walk, so a folder without leftovers costs one directory walk and no
+allocation per file. Usually called through [`SaveManager.DeleteLeftoversAsync`](SaveManager.md#leftovers).
+
+With `deleteLeftoversWhenListing: true`, every listing (`PopulateAsync`, also the ones `MultiFileSaveLayout` and
+`SaveSlotBrowser` take) deletes the leftovers it walks past. It needs `ENABLE_PERSISTENCE_SAFE_CONCURRENCY`: the
+constructor throws `NotSupportedException` without it, in the Editor too.
+
+> [!IMPORTANT]
+> The clean-up tells a leftover from a file in use by the per-file locks, which exist under
+> `ENABLE_PERSISTENCE_SAFE_CONCURRENCY` and in the Editor. In a player without the define, call `DeleteLeftoversAsync`
+> only while nothing writes to the folder (at startup, before the first save): a save in flight could lose its `.tmp`
+> and fail.
+
 > [!NOTE]
 > An empty file reads as "not found": `TryReadAsync` only returns data for a file with at least one byte.
 
@@ -141,8 +163,9 @@ session.
 |-----------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|--------------------------------------------------|
 | `rootDirectory` | The folder saves go in. Resolved to a full path once, in the constructor. A relative path resolves against the process's working directory, which differs between the Editor and players: use an absolute one.                                                                               | `Application.persistentDataPath` (null or empty) |
 | `fileExtension` | Appended to every key after a dot. A leading dot is ignored (`".dat"` and `"dat"` are the same). Empty, whitespace, a backslash, a character the platform forbids in file names, or an extension ending in `.tmp` or `.bak` (any case) throws `InvalidPathException`: the extension is what keeps saves apart from their `.tmp` and `.bak` files. | `save` (null)                                    |
+| `deleteLeftoversWhenListing` | Every listing also deletes [leftovers](#leftovers). Needs `ENABLE_PERSISTENCE_SAFE_CONCURRENCY` (`NotSupportedException` otherwise). | `false` |
 
-`FileStorageDescriptor` has the same two fields for the Inspector: an empty root means `persistentDataPath`, and the
+`FileStorageDescriptor` has the same three fields for the Inspector: an empty root means `persistentDataPath`, and the
 extension defaults to `save` (see [Descriptors](Descriptors.md)).
 
 ## Scripting
@@ -156,6 +179,7 @@ extension defaults to `save` (see [Descriptors](Descriptors.md)).
 | `MoveAsync(source, destination, ct)` | `IMovableStorage`: renames the file, replacing `destination`. False when `source` has no file.                                                                          |
 | `CopyAsync(source, destination, ct)` | `IMovableStorage`: copies the file on disk, replacing `destination`. False when `source` has no file.                                                                   |
 | `WriteKeepingPreviousAsync(key, data, previousKey, ct)` | `IMovableStorage`: the crash-safe write, renaming the previous file to `previousKey`. Returns whether there was one.                                  |
+| `DeleteLeftoversAsync(ct)`         | `ICleanableStorage`: deletes the `.tmp` files and stale `.bak` files crashes left; returns how many (see [Leftovers](#leftovers)). |
 | `PopulateAsync(destination, ct)`   | `IListableStorage`: appends one `StorageKeyInfo` (key, size, last write time) per save file under the root and returns how many it added. Doesn't clear `destination`.       |
 | `Dispose()`                        | Clears the path cache. The process-wide file locks stay, since other storages may share them.                                                                                |
 
@@ -169,7 +193,7 @@ platform. Size and write time come from the walk itself, so no file is opened. A
 straight back to `TryReadAsync`.
 
 - `.tmp` files are never listed. A `.bak` is listed only when its live file is missing (a slot that crashed
-  mid-write), since a read restores it.
+  mid-write), since a read restores it. With `deleteLeftoversWhenListing`, the others are deleted on the way.
 - A root that doesn't exist yet (a fresh install) lists nothing rather than failing.
 - Files under the root that aren't saves (other extensions) are ignored, but every `.<extension>` file under the root
   is reported, so give each storage its own folder or its own extension.

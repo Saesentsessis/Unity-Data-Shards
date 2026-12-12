@@ -110,6 +110,62 @@ namespace Saesentsessis.Persistence.Tests
 		});
 
 		[UnityTest]
+		public IEnumerator OneListSavedToTwoSlotsInTurn_KeepsBothCurrent() => AsyncTest.Run(async () =>
+		{
+			// An autosave ring, or a manual slot beside an autosave: the save to one slot clears the flags of
+			// shards the other slot hasn't received yet.
+			using var manager = CreateManager("multi-file", new MemoryStorage());
+			var shards = Shards((A, 1), (B, 1));
+
+			await manager.SaveAsync("a", shards);
+			await manager.SaveAsync("b", shards);
+			Change(shards, A, 2);
+			await manager.SaveAsync("a", shards);
+			await manager.SaveAsync("b", shards);
+
+			Assert.AreEqual("a=2 b=1", Describe(await manager.LoadAsync("a")));
+			Assert.AreEqual("a=2 b=1", Describe(await manager.LoadAsync("b")));
+		});
+
+		[UnityTest]
+		public IEnumerator AListLoadedFromOneSlot_SavedToAnother_ThenBack_KeepsTheFirstCurrent() => AsyncTest.Run(async () =>
+		{
+			var storage = new MemoryStorage();
+
+			using (var writer = CreateManager("multi-file", storage))
+				await writer.SaveAsync("a", Shards((A, 1), (B, 1)));
+
+			using var manager = CreateManager("multi-file", storage);
+			var shards = await manager.LoadAsync("a");
+
+			// The quick-save next to an autosave: the save to "b" clears A's flag, which "a" never received.
+			Change(shards, A, 2);
+			await manager.SaveAsync("b", shards);
+			await manager.SaveAsync("a", shards);
+
+			Assert.AreEqual("a=2 b=1", Describe(await manager.LoadAsync("a")));
+		});
+
+		[UnityTest]
+		public IEnumerator RepeatedSavesToOneSlot_AfterAnotherSlot_AreIncrementalAgain() => AsyncTest.Run(async () =>
+		{
+			var storage = new MemoryStorage();
+			using var manager = CreateManager("multi-file", storage);
+			var shards = Shards((A, 1), (B, 1));
+
+			await manager.SaveAsync("a", shards);
+			await manager.SaveAsync("b", shards);
+			await manager.SaveAsync("a", shards);
+
+			Change(shards, A, 2);
+			var before = storage.WriteCounts.Values.Sum();
+			await manager.SaveAsync("a", shards);
+
+			Assert.AreEqual(2, storage.WriteCounts.Values.Sum() - before, "one shard file and the envelope");
+			Assert.AreEqual("a=2 b=1", Describe(await manager.LoadAsync("a")));
+		});
+
+		[UnityTest]
 		public IEnumerator LoadAsStore_ThenSave_StaysIncremental() => AsyncTest.Run(async () =>
 		{
 			var storage = new MemoryStorage();

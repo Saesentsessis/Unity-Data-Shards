@@ -37,6 +37,12 @@ namespace Saesentsessis.Persistence.Threading
 		public void Enter() => _semaphore?.Wait();
 
 		/// <summary>
+		/// Claims the resource only if it is free, without waiting. Where the gates are compiled out it always
+		/// succeeds: nothing is coordinated there.
+		/// </summary>
+		public bool TryEnter() => _semaphore == null || _semaphore.Wait(0);
+
+		/// <summary>
 		/// Releases the resource. Pair with every successful <see cref="Enter"/> or
 		/// <see cref="EnterAsync"/>, and with nothing else.
 		/// </summary>

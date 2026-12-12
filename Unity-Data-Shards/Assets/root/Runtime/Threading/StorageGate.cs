@@ -1,6 +1,7 @@
 #if UNITY_6000_5_OR_NEWER && !PERSISTENCE_LEGACY_LIFECYCLE
 #define PERSISTENCE_LIFECYCLE_ATTRIBUTES
 #endif
+using System;
 using System.Threading;
 #if UNITY_6000_5_OR_NEWER
 using Unity.Scripting.LifecycleManagement;
@@ -98,7 +99,10 @@ namespace Saesentsessis.Persistence.Threading
 		/// path. Two callers naming the same resource must produce the same string, which is what
 		/// makes them meet.
 		/// </param>
-		public static StorageGateHold Get(string resource)
+		public static StorageGateHold Get(string resource) => Get(resource.AsSpan());
+
+		/// <summary><see cref="Get(string)"/> for a resource name that is part of a longer string, without cutting it out.</summary>
+		public static StorageGateHold Get(ReadOnlySpan<char> resource)
 		{
 #if ENABLE_PERSISTENCE_SAFE_CONCURRENCY || UNITY_EDITOR
 			return new StorageGateHold(Volatile.Read(ref _stripes)[StripeOf(resource)]);
@@ -159,8 +163,25 @@ namespace Saesentsessis.Persistence.Threading
 		}
 
 		/// <summary>The stripe <paramref name="resource"/> maps to: a case-insensitive hash, stable for the process.</summary>
-		internal static int StripeOf(string resource)
-			=> System.StringComparer.OrdinalIgnoreCase.GetHashCode(resource) & (StripeCount - 1);
+		internal static int StripeOf(string resource) => StripeOf(resource.AsSpan());
+
+		/// <summary>
+		/// FNV-1a over the upper-cased characters: one function for strings and spans alike (the BCL's span and
+		/// string hashes aren't guaranteed to agree on every runtime), and no allocation.
+		/// </summary>
+		internal static int StripeOf(ReadOnlySpan<char> resource)
+		{
+			var hash = 2166136261u;
+
+			foreach (var c in resource)
+			{
+				hash ^= char.ToUpperInvariant(c);
+				hash *= 16777619u;
+			}
+
+			// The low bits of FNV-1a mix poorly on their own; fold the high half in.
+			return (int)((hash ^ (hash >> 16)) & (StripeCount - 1));
+		}
 
 		/// <summary>
 		/// Replaces every gate. Whoever holds one keeps it and releases it as usual; the next caller for

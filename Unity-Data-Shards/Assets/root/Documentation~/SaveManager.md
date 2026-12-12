@@ -68,6 +68,7 @@ decide what it becomes on the medium (a file name, a PlayerPrefs key, a cloud fi
 | `SaveAsync(slot, shards, SaveOptions, cancellation)`                      | `SaveAsync` with options: a [metadata file](SlotMetadata.md) for the save, and keeping the previous save as a [version](SlotVersions.md). Returns a `SaveResult` (`KeptPrevious`, `MetadataSaved`); nothing after the commit fails the save. |
 | `ReadMetadataAsync(slot, version, verify, cancellation)`                 | Reads a save's [metadata file](SlotMetadata.md), checked against the save by default. `SupportsMetadata` says whether the layout stores them. |
 | `LoadVersionAsync`, `ListVersionsAsync`, `CopyToVersionAsync`, `CopyVersionAsync`, `RenameVersionAsync`, `RestoreVersionAsync`, `DeleteVersionAsync` | Kept versions of a slot: see [Slot Versions](SlotVersions.md). Throw `NotSupportedException` when the layout has none (`SupportsVersions`). |
+| `DeleteLeftoversAsync(cancellation)`                                     | Deletes the files crashed or failed saves and deletes left behind; returns how many. See [Leftovers](#leftovers). |
 | `ImportAsync(pipeline, slot, overwrite, cancellation)`                   | Extension: runs a [ShardImportPipeline](ShardImportPipeline.md) and saves its shards into the slot, unless the slot already holds a save.                   |
 | `Dispose()`                                                              | Releases the manager and the whole chain under it. Deferred while operations are in flight (see [Disposing](#disposing)).                                   |
 
@@ -233,6 +234,29 @@ public sealed class SaveService : MonoBehaviour
 
 Disposing the manager doesn't dispose the shards; a [ShardStore](ShardStore.md) does that for shards that implement
 `IDisposable`.
+
+## Leftovers
+
+A crash can leave files that nothing reads and that only the next write or delete of the same key removes:
+`FileStorage`'s `.tmp` and stale `.bak` files, and `MultiFileSaveLayout`'s shard files that no envelope names (the new
+files of a save that crashed before its commit, or the replaced ones of a save that crashed after it). A slot saved
+again cleans its own; a slot or a key never touched again keeps them. `DeleteLeftoversAsync()` removes them, for the
+game to call when it suits (at startup, or from a settings menu); nothing calls it for you.
+
+- **The storage's first** (`ICleanableStorage`; see [FileStorage](FileStorage.md#leftovers)), **then each slot's**
+  (`ICleanableSaveLayout`): every slot with shard files is listed again, its envelope and every kept version's are read,
+  and each shard file none of them names is deleted. A slot with an envelope that is there but can't be read is left
+  alone. `SingleFileSaveLayout` has nothing of its own.
+- **Each slot is cleaned like any other operation on it,** never at the same time as one, so a save in flight keeps
+  the files it hasn't committed yet.
+- **Cost:** one walk of the save folder, then, with `MultiFileSaveLayout`, one listing per slot with shard files plus a
+  read of its envelopes (records only). Over Cloud Save each listing and read is a request.
+- Returns 0 when the layout has no clean-up (a custom layout that doesn't implement `ICleanableSaveLayout`).
+
+> [!IMPORTANT]
+> Without `ENABLE_PERSISTENCE_SAFE_CONCURRENCY` nothing keeps the clean-up apart from operations in flight: it throws
+> `InvalidOperationException` while this manager has one, and must not overlap a save started meanwhile, through this
+> manager or any other storage over the same folder.
 
 ## Migrations
 

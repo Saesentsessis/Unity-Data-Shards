@@ -18,6 +18,7 @@ using SlotMetadataTask = System.Threading.Tasks.Task<Saesentsessis.Persistence.C
 using Saesentsessis.Persistence.Buffers;
 using Saesentsessis.Persistence.Core;
 using Saesentsessis.Persistence.Storage;
+using Saesentsessis.Persistence.Threading;
 using Unity.Collections;
 using Unity.Collections.LowLevel.Unsafe;
 using UnityEngine.Pool;
@@ -47,7 +48,8 @@ namespace Saesentsessis.Persistence.Layout
 	/// read and a write of the whole save. Deleting a slot deletes its versions.
 	/// </para>
 	/// </remarks>
-	public sealed class SingleFileSaveLayout : ISaveLayout, ISlotKeyMapper, IVersionedSaveLayout, ISlotMetadataLayout
+	public sealed class SingleFileSaveLayout : ISaveLayout, ISlotKeyMapper, IVersionedSaveLayout, ISlotMetadataLayout,
+		ICleanableSaveLayout
 	{
 		// guid(16) + offset(4) + length(4)
 		private const int RangeSize = 24;
@@ -126,6 +128,24 @@ namespace Saesentsessis.Persistence.Layout
 
 		public BoolTask ExistsAsync(string slot, CancellationToken cancellation = default)
 			=> _storage.ExistsAsync(slot, cancellation);
+
+		#region Leftovers
+
+		/// <inheritdoc />
+		public IntTask DeleteStorageLeftoversAsync(CancellationToken cancellation = default)
+			=> StorageKeyOperations.DeleteLeftoversAsync(_storage, cancellation);
+
+		/// <inheritdoc />
+		/// <remarks>None: every file of this layout is a whole save, replaced in one write.</remarks>
+		public IntTask PopulateLeftoverSlotsAsync(IList<string> destination, CancellationToken cancellation = default)
+			=> PersistenceTask.FromResult(0);
+
+		/// <inheritdoc />
+		/// <remarks>None (see <see cref="PopulateLeftoverSlotsAsync"/>).</remarks>
+		public IntTask DeleteLeftoversAsync(string slot, CancellationToken cancellation = default)
+			=> PersistenceTask.FromResult(0);
+
+		#endregion
 
 		/// <remarks>
 		/// Deletes the slot's versions too, first: every <c>slot/&lt;version&gt;</c> key a listing finds, or,

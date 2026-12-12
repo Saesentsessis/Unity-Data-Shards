@@ -1,11 +1,14 @@
 using System;
 using System.Threading;
 using Saesentsessis.Persistence.Core;
+using Saesentsessis.Persistence.Threading;
 using Unity.Collections;
 #if PERSISTENCE_HAS_UNITASK
 using BoolTask = Cysharp.Threading.Tasks.UniTask<bool>;
+using IntTask = Cysharp.Threading.Tasks.UniTask<int>;
 #else
 using BoolTask = System.Threading.Tasks.Task<bool>;
+using IntTask = System.Threading.Tasks.Task<int>;
 #endif
 
 namespace Saesentsessis.Persistence.Storage
@@ -16,13 +19,31 @@ namespace Saesentsessis.Persistence.Storage
 	/// key otherwise.
 	/// </summary>
 	/// <remarks>
+	/// <para>
 	/// The fallback costs one read and one write of the value (plus a delete for a move), and holds the
 	/// value in native memory in between. Its order keeps every step recoverable: a move writes the
 	/// destination before deleting the source, and a keeping write copies the previous value before
 	/// overwriting it, so a crash leaves a duplicate at worst, never a lost value.
+	/// </para>
+	/// <para>
+	/// Also forwards a leftover clean-up to storages that have one (<see cref="ICleanableStorage"/>).
+	/// </para>
 	/// </remarks>
 	public static class StorageKeyOperations
 	{
+		/// <summary>
+		/// See <see cref="ICleanableStorage.DeleteLeftoversAsync"/>; 0 for a storage that leaves none.
+		/// </summary>
+		public static IntTask DeleteLeftoversAsync(IStorage storage, CancellationToken cancellation = default)
+		{
+			if (storage == null)
+				throw new ArgumentNullException(nameof(storage));
+
+			return storage is ICleanableStorage cleanable
+				? cleanable.DeleteLeftoversAsync(cancellation)
+				: PersistenceTask.FromResult(0);
+		}
+
 		/// <summary>See <see cref="IMovableStorage.MoveAsync"/>.</summary>
 		public static BoolTask MoveAsync(IStorage storage, string source, string destination, CancellationToken cancellation = default)
 		{

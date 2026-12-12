@@ -37,6 +37,10 @@ namespace Saesentsessis.Persistence
 	{
 		private const int MinArenaCapacity = 16 * 1024;
 
+		// Cached: a lambda passed to ConditionalWeakTable.GetValue would be a new delegate per call.
+		private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<object, LastSlot>.CreateValueCallback CreateLastSlot
+			= static _ => new LastSlot();
+
 		private readonly IPipeline _pipeline;
 		private readonly MigrationRegistry _migrations;
 
@@ -45,7 +49,12 @@ namespace Saesentsessis.Persistence
 		// reused verbatim — an incremental save of one dirty shard skips the whole
 		// type-dedup/record-build pass. The store is held weakly so the cache never
 		// extends shard lifetimes; entries are evicted on DeleteAsync or replacement.
+		// Saves to different slots run at once under safe concurrency.
+#if ENABLE_PERSISTENCE_SAFE_CONCURRENCY
+		private readonly ConcurrentDictionary<string, EnvelopeCacheEntry> _envelopeCache = new();
+#else
 		private readonly Dictionary<string, EnvelopeCacheEntry> _envelopeCache = new();
+#endif
 
 		// The cache above is read-modify-written across awaits (look up, build, evict, store), which
 		// no thread-safe dictionary can make atomic on its own: two savers can both miss, both
@@ -63,6 +72,12 @@ namespace Saesentsessis.Persistence
 #else
 		private readonly Dictionary<string, WeakReference<object>> _slotOrigins = new();
 #endif
+
+		// The other direction: the slot each list was last loaded into or saved from. A list saved to slot A,
+		// then to slot B, is clean for B only: the save to B cleared the flags of shards A never received, so A
+		// must not trust them. Keyed weakly by the list; thread-safe; the holder is reused, so a list's later
+		// saves allocate nothing.
+		private readonly System.Runtime.CompilerServices.ConditionalWeakTable<object, LastSlot> _listSlots = new();
 
 		// Disposal is deferred while anything is in flight: an operation that has started keeps
 		// reading the cached envelope, the slot's range buffer and the layout until it returns, so
@@ -604,19 +619,117 @@ namespace Saesentsessis.Persistence
 
 		#endregion
 
+		#region Leftovers
+
+		/// <summary>
+		/// Deletes the files that crashed or failed saves and deletes left behind, and that nothing reads or
+		/// removes on its own any more; returns how many it deleted. Call it when it suits the game (at
+		/// startup, from a settings menu); nothing calls it for you.
+		/// </summary>
+		/// <remarks>
+		/// <para>
+		/// The storage's leftovers first (<see cref="ICleanableStorage"/>: <c>FileStorage</c>'s <c>.tmp</c>
+		/// files and stale <c>.bak</c> files), then the layout's own, slot by slot
+		/// (<see cref="ICleanableSaveLayout"/>: <c>MultiFileSaveLayout</c>'s shard files that no envelope,
+		/// live or kept, names). Each slot is cleaned like any other operation on it, never at the same time as
+		/// one. 0 when the layout has no clean-up.
+		/// </para>
+		/// <para>
+		/// Cost: one walk of the save folder, then, with <c>MultiFileSaveLayout</c>, one listing per slot that
+		/// has shard files plus a read of its envelope and every kept version's. Over Cloud Save each listing
+		/// and read is a request.
+		/// </para>
+		/// <para>
+		/// <b>Without <c>ENABLE_PERSISTENCE_SAFE_CONCURRENCY</c></b>, nothing keeps it apart from operations in
+		/// flight: it throws while this manager has one, and must not overlap a save started meanwhile, here or
+		/// through any other storage over the same folder.
+		/// </para>
+		/// </remarks>
+		/// <exception cref="InvalidOperationException">
+		/// Without <c>ENABLE_PERSISTENCE_SAFE_CONCURRENCY</c>: another operation of this manager is in flight.
+		/// </exception>
+		public async IntTask DeleteLeftoversAsync(CancellationToken cancellation = default)
+		{
+			EnterOperation();
+
+			try
+			{
+#if !ENABLE_PERSISTENCE_SAFE_CONCURRENCY
+				// Never [Conditional]: caller input. This operation is counted already.
+				if (Volatile.Read(ref _operationsInFlight) > 1)
+					throw new InvalidOperationException(
+						"[SaveManager] DeleteLeftoversAsync can't run while another operation of this manager is in " +
+						"flight: without ENABLE_PERSISTENCE_SAFE_CONCURRENCY nothing would keep it from deleting the " +
+						"files a save is writing.");
+#endif
+
+				var layout = _pipeline.Cleanup;
+
+				if (layout == null)
+					return 0;
+
+				var deleted = await layout.DeleteStorageLeftoversAsync(cancellation);
+				var slots = ListPool<string>.Get();
+
+				try
+				{
+					await layout.PopulateLeftoverSlotsAsync(slots, cancellation);
+
+					foreach (var slot in slots)
+					{
+						await _slotGate.EnterAsync(slot, cancellation);
+
+						try
+						{
+							deleted += await layout.DeleteLeftoversAsync(slot, cancellation);
+						}
+						finally
+						{
+							_slotGate.Exit(slot);
+						}
+					}
+				}
+				finally
+				{
+					ListPool<string>.Release(slots);
+				}
+
+				return deleted;
+			}
+			finally
+			{
+				LeaveOperation();
+			}
+		}
+
+		#endregion
+
 		#region Slot origins
 
-		/// <summary>Whether <paramref name="shards"/> is the list the slot was last loaded into or saved from.</summary>
+		/// <summary>
+		/// Whether <paramref name="shards"/> is the list the slot was last loaded into or saved from, and the slot
+		/// is the last one the list was loaded from or saved to.
+		/// </summary>
 		private bool IsOrigin(string slot, IReadOnlyList<IDataShard> shards)
-			=> _slotOrigins.TryGetValue(slot, out var origin) && origin.TryGetTarget(out var target) && ReferenceEquals(target, shards);
+			=> _slotOrigins.TryGetValue(slot, out var origin) && origin.TryGetTarget(out var target) && ReferenceEquals(target, shards)
+				&& _listSlots.TryGetValue(shards, out var last) && string.Equals(last.Slot, slot);
 
-		// Reuses the slot's WeakReference: the steady state (one list saved to one slot) allocates nothing.
+		// Reuses the slot's WeakReference and the list's holder: the steady state (one list saved to one slot)
+		// allocates nothing.
 		private void SetOrigin(string slot, object shards)
 		{
 			if (_slotOrigins.TryGetValue(slot, out var origin))
 				origin.SetTarget(shards);
 			else
 				_slotOrigins[slot] = new WeakReference<object>(shards);
+
+			_listSlots.GetValue(shards, CreateLastSlot).Slot = slot;
+		}
+
+		/// <summary>The slot a list was last loaded into or saved from. A class: the weak table's value.</summary>
+		private sealed class LastSlot
+		{
+			public string Slot;
 		}
 
 		/// <summary>
@@ -626,7 +739,10 @@ namespace Saesentsessis.Persistence
 		internal void TransferOrigin(string slot, object from, object to)
 		{
 			if (_slotOrigins.TryGetValue(slot, out var origin) && origin.TryGetTarget(out var target) && ReferenceEquals(target, from))
+			{
 				origin.SetTarget(to);
+				_listSlots.GetValue(to, CreateLastSlot).Slot = slot;
+			}
 		}
 
 		#endregion
@@ -1026,6 +1142,9 @@ namespace Saesentsessis.Persistence
 			/// <summary>The layout's metadata capability, or null when it has none.</summary>
 			ISlotMetadataLayout Metadata { get; }
 
+			/// <summary>The layout's leftover clean-up, or null when it has none.</summary>
+			ICleanableSaveLayout Cleanup { get; }
+
 			void ValidateSlot(string slot);
 
 			/// <summary>Writes the save, keeping the previous one as <paramref name="keepPreviousAs"/> when given; returns whether one was kept.</summary>
@@ -1043,18 +1162,28 @@ namespace Saesentsessis.Persistence
 			private readonly ISaveLayout _layout;
 
 			// Per-slot arena sizing: start each save at the previous payload size so the
-			// steady state never grows mid-serialization. Main-thread-affine — only
-			// touched after SwitchToMainThread.
+			// steady state never grows mid-serialization. Saves to different slots run at once
+			// under safe concurrency, and an operation started off the main thread stays there.
+#if ENABLE_PERSISTENCE_SAFE_CONCURRENCY
+			private readonly ConcurrentDictionary<string, int> _arenaSizeHints = new();
+#else
 			private readonly Dictionary<string, int> _arenaSizeHints = new();
+#endif
 
 			// Per-slot range arrays, reused across saves. Unmanaged, so every exit path — Dispose,
-			// DeleteAsync, growth — has to release the old one.
+			// DeleteAsync, growth — has to release the old one. Only the slot's own operation
+			// (serialized by SlotGate) touches its entry; other slots' entries change beside it.
+#if ENABLE_PERSISTENCE_SAFE_CONCURRENCY
+			private readonly ConcurrentDictionary<string, NativeArray<ShardBlobRange>> _rangeBuffers = new();
+#else
 			private readonly Dictionary<string, NativeArray<ShardBlobRange>> _rangeBuffers = new();
+#endif
 
 			// Resolved once: the cast is a type test per save otherwise, and the answer cannot change.
 			private readonly IIncrementalSaveLayout _incremental;
 			private readonly IVersionedSaveLayout _versions;
 			private readonly ISlotMetadataLayout _metadata;
+			private readonly ICleanableSaveLayout _cleanup;
 
 			public UnmanagedPipeline(ISerializer serializer, ISaveLayout layout)
 			{
@@ -1063,6 +1192,7 @@ namespace Saesentsessis.Persistence
 				_incremental = layout as IIncrementalSaveLayout;
 				_versions = layout as IVersionedSaveLayout;
 				_metadata = layout as ISlotMetadataLayout;
+				_cleanup = layout as ICleanableSaveLayout;
 
 				WarnIfIncrementalWithoutMembership(layout, layout.RequiresFullSnapshot);
 			}
@@ -1074,6 +1204,8 @@ namespace Saesentsessis.Persistence
 			public IVersionedSaveLayout Versions => _versions;
 
 			public ISlotMetadataLayout Metadata => _metadata;
+
+			public ICleanableSaveLayout Cleanup => _cleanup;
 
 			public void ValidateSlot(string slot) => _layout.ValidateSlot(slot);
 
@@ -1231,10 +1363,11 @@ namespace Saesentsessis.Persistence
 			{
 				_arenaSizeHints.Clear();
 
-				// Unmanaged and reused across saves, so nothing else will collect them.
-				foreach (var buffer in _rangeBuffers.Values)
-					if (buffer.IsCreated)
-						buffer.Dispose();
+				// Unmanaged and reused across saves, so nothing else will collect them. Pairs, not
+				// Values: a concurrent dictionary's Values copies into a new list.
+				foreach (var pair in _rangeBuffers)
+					if (pair.Value.IsCreated)
+						pair.Value.Dispose();
 
 				_rangeBuffers.Clear();
 				_layout.Dispose();
@@ -1245,7 +1378,12 @@ namespace Saesentsessis.Persistence
 		{
 			private readonly ISerializer _serializer;
 			private readonly IManagedSaveLayout _layout;
+
+#if ENABLE_PERSISTENCE_SAFE_CONCURRENCY
+			private readonly ConcurrentDictionary<string, int> _arenaSizeHints = new();
+#else
 			private readonly Dictionary<string, int> _arenaSizeHints = new();
+#endif
 
 			private readonly IIncrementalSaveLayout _incremental;
 
@@ -1266,6 +1404,8 @@ namespace Saesentsessis.Persistence
 			public IVersionedSaveLayout Versions => null;
 
 			public ISlotMetadataLayout Metadata => null;
+
+			public ICleanableSaveLayout Cleanup => null;
 
 			public void ValidateSlot(string slot) => SlotVersionNames.ThrowIfReservedSlot(slot);
 
@@ -1491,8 +1631,8 @@ namespace Saesentsessis.Persistence
 			if (Interlocked.Exchange(ref _isReleased, 1) != 0)
 				return;
 
-			foreach (var entry in _envelopeCache.Values)
-				ReleaseEnvelope(entry.Envelope);
+			foreach (var pair in _envelopeCache)
+				ReleaseEnvelope(pair.Value.Envelope);
 
 			_envelopeCache.Clear();
 			_slotOrigins.Clear();

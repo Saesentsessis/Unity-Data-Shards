@@ -31,7 +31,7 @@ namespace Saesentsessis.Persistence.Storage
 	/// takes a second pair, which then stays in the pool. Peak memory is therefore two buffers of the
 	/// largest transformed value per write that was in flight at once.
 	/// </remarks>
-	public sealed class TransformStorage : IStorage, IListableStorage, IMovableStorage
+	public sealed class TransformStorage : IStorage, IListableStorage, IMovableStorage, ICleanableStorage
 	{
 		private readonly IStorage _inner;
 		private readonly IStorageTransform[] _transforms;
@@ -224,6 +224,11 @@ namespace Saesentsessis.Persistence.Storage
 			=> _inner is IMovableStorage movable
 				? movable.WriteKeepingPreviousAsync(key, data, previousKey, cancellation)
 				: StorageKeyOperations.WriteAfterCopyAsync(_inner, key, data, previousKey, cancellation);
+
+		/// <inheritdoc />
+		/// <remarks>The wrapped storage's leftovers; 0 when it leaves none (it isn't an <see cref="ICleanableStorage"/>).</remarks>
+		public IntTask DeleteLeftoversAsync(CancellationToken cancellation = default)
+			=> StorageKeyOperations.DeleteLeftoversAsync(_inner, cancellation);
 
 		public BoolTask ExistsAsync(string key, CancellationToken cancellation = default)
 			=> _inner.ExistsAsync(key, cancellation);
