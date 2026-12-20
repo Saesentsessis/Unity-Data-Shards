@@ -260,7 +260,7 @@ jobs:
           git --no-pager status --short -- "$PROJECT_PATH"
 
       # --------------------------------------------------------------------- #
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: Test results for ${{ inputs.unityVersion }} ${{ inputs.testMode }} ${{ inputs.variant }} on ${{ matrix.platform }}
