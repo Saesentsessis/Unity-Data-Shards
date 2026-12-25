@@ -68,6 +68,7 @@ decide what it becomes on the medium (a file name, a PlayerPrefs key, a cloud fi
 | `SaveAsync(slot, shards, SaveOptions, cancellation)`                      | `SaveAsync` with options: a [metadata file](SlotMetadata.md) for the save, and keeping the previous save as a [version](SlotVersions.md). Returns a `SaveResult` (`KeptPrevious`, `MetadataSaved`); nothing after the commit fails the save. |
 | `ReadMetadataAsync(slot, version, verify, cancellation)`                 | Reads a save's [metadata file](SlotMetadata.md), checked against the save by default. `SupportsMetadata` says whether the layout stores them. |
 | `LoadVersionAsync`, `ListVersionsAsync`, `CopyToVersionAsync`, `CopyVersionAsync`, `RenameVersionAsync`, `RestoreVersionAsync`, `DeleteVersionAsync` | Kept versions of a slot: see [Slot Versions](SlotVersions.md). Throw `NotSupportedException` when the layout has none (`SupportsVersions`). |
+| `TrySaveImmediately(slot, shards, options, out result)`                   | Saves before returning, on the calling thread; false when the slot or a file is in use. See [Saving immediately](#saving-immediately). `SupportsImmediateSave` says whether the layout and storage can. |
 | `DeleteLeftoversAsync(cancellation)`                                     | Deletes the files crashed or failed saves and deletes left behind; returns how many. See [Leftovers](#leftovers). |
 | `ImportAsync(pipeline, slot, overwrite, cancellation)`                   | Extension: runs a [ShardImportPipeline](ShardImportPipeline.md) and saves its shards into the slot, unless the slot already holds a save.                   |
 | `Dispose()`                                                              | Releases the manager and the whole chain under it. Deferred while operations are in flight (see [Disposing](#disposing)).                                   |
@@ -234,6 +235,49 @@ public sealed class SaveService : MonoBehaviour
 
 Disposing the manager doesn't dispose the shards; a [ShardStore](ShardStore.md) does that for shards that implement
 `IDisposable`.
+
+## Saving immediately
+
+`TrySaveImmediately(slot, shards, options, out result)` does what `SaveAsync` does before it returns: the shards are
+serialized on the calling thread and the layout writes through its storage's synchronous members. It is for the
+moments no later frame is guaranteed. On Android the update loop stops once `OnApplicationPause(true)` returns, so an
+asynchronous save started there finishes only when the app comes back, and not at all if the OS ends it in the
+background (measured on a Xiaomi 15C: the file was written 13 s later, after the resume).
+
+```csharp
+void OnApplicationPause(bool paused)
+{
+    if (paused == false)
+        return;
+
+    // False: another save is running, and waiting for it here could never end. Start an asynchronous save
+    // instead; it finishes when the app comes back (or the running one already covers this state).
+    if (manager.SupportsImmediateSave == false || manager.TrySaveImmediately("autosave", store, default, out _) == false)
+        _ = manager.SaveAsync("autosave", store);
+}
+```
+
+- **Same result as `SaveAsync`:** the same keys and bytes, versions (`SaveOptions.KeepPreviousAs`), the metadata file,
+  dirty flags and crash safety (the envelope is still the commit point).
+- **Returns false, leaving the save as it was, when it would overlap another operation**, which may need this thread
+  to finish, so waiting for it could never end:
+  - under `ENABLE_PERSISTENCE_SAFE_CONCURRENCY`: when another operation holds the slot or one of its files (a file lock
+    held by a write on a pool thread is waited for up to 100 ms);
+  - without it: when **any** other operation of this manager is in flight, any slot. The slot and file locks don't
+    exist in such a player, so this is the only check.
+
+  `MultiFileSaveLayout` may leave new shard files of a refused save behind; nothing names them, and a later save or
+  `DeleteLeftoversAsync` removes them.
+- **Where it works (`SupportsImmediateSave`):** both shipped layouts over `FileStorage` (not on WebGL, where a file is
+  stored only once an asynchronous IndexedDB sync completes), `PlayerPrefsStorage` (main thread only) and a
+  `TransformStorage` over either. Not over Cloud Save. Otherwise it throws `NotSupportedException`.
+- **Cost:** the calling thread does all the work; keep the save small where the thread has a deadline (Android gives
+  pausing little time). A slot's first save per manager also lists the storage and reads every version's envelope;
+  an earlier save in the session (or loading the slot) pays that instead. `MultiFileSaveLayout` writes one file per
+  changed shard, each flushed to the disk, and deletes the files the *previous* commit replaced rather than this
+  one's, so each save deletes at most one commit's worth.
+- Capabilities: `ISynchronousSaveLayout` (layouts) and `ISynchronousStorage` (storages); a storage that can't take its
+  lock in time throws `StorageBusyException`.
 
 ## Leftovers
 

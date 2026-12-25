@@ -34,11 +34,11 @@ namespace Saesentsessis.Persistence.Tests
 		private const string Slot = "hero";
 		private const string Missing = "(none)";
 
-		private static readonly Guid A = new("1e570000-0000-4000-8000-00000000000a");
-		private static readonly Guid B = new("1e570000-0000-4000-8000-00000000000b");
-
 		// A shard key of the slot no envelope names: the new file of a save that crashed before its commit.
 		private const string OrphanSegment = "0123456789abcdef0123456789abcdef-0000000a";
+
+		private static readonly Guid A = new("1e570000-0000-4000-8000-00000000000a");
+		private static readonly Guid B = new("1e570000-0000-4000-8000-00000000000b");
 
 		private static readonly byte[] Bytes = Encoding.UTF8.GetBytes("bytes");
 
@@ -61,7 +61,7 @@ namespace Saesentsessis.Persistence.Tests
 		#region FileStorage
 
 		[UnityTest]
-		public IEnumerator FileStorage_DeletesTmpAndStaleBakFiles_AndKeepsSavesAndALoneBak() => AsyncTest.Run(async () =>
+		public IEnumerator DeleteLeftoversAsync_FileStorage_DeletesTmpAndStaleBakAndKeepsSavesAndALoneBak() => AsyncTest.Run(async () =>
 		{
 			var storage = new FileStorage(_directory);
 			await WriteAsync(storage, "a");
@@ -84,7 +84,7 @@ namespace Saesentsessis.Persistence.Tests
 		});
 
 		[UnityTest]
-		public IEnumerator FileStorage_AWriteThatFailedBeforeItsRename_LeavesATmpThatIsDeleted() => AsyncTest.Run(async () =>
+		public IEnumerator DeleteLeftoversAsync_FileStorageWriteFailedBeforeRename_DeletesItsTmp() => AsyncTest.Run(async () =>
 		{
 			try
 			{
@@ -105,7 +105,7 @@ namespace Saesentsessis.Persistence.Tests
 
 #if ENABLE_PERSISTENCE_SAFE_CONCURRENCY || UNITY_EDITOR
 		[UnityTest]
-		public IEnumerator FileStorage_SkipsAFileWhoseKeyIsLocked() => AsyncTest.Run(async () =>
+		public IEnumerator DeleteLeftoversAsync_FileStorageKeyLocked_SkipsItsFiles() => AsyncTest.Run(async () =>
 		{
 			var storage = new FileStorage(_directory);
 			Touch("a.save.tmp");
@@ -130,7 +130,7 @@ namespace Saesentsessis.Persistence.Tests
 
 #if ENABLE_PERSISTENCE_SAFE_CONCURRENCY
 		[UnityTest]
-		public IEnumerator FileStorage_ListingWithTheFlag_DeletesLeftovers_AndListsTheSaves() => AsyncTest.Run(async () =>
+		public IEnumerator PopulateAsync_FileStorageWithLeftoverFlag_DeletesLeftoversAndListsSaves() => AsyncTest.Run(async () =>
 		{
 			var storage = new FileStorage(_directory, null, deleteLeftoversWhenListing: true);
 			await WriteAsync(storage, "a");
@@ -146,7 +146,7 @@ namespace Saesentsessis.Persistence.Tests
 		});
 
 		[UnityTest]
-		public IEnumerator FileStorage_ListingWithoutTheFlag_DeletesNothing() => AsyncTest.Run(async () =>
+		public IEnumerator PopulateAsync_FileStorageWithoutLeftoverFlag_DeletesNothing() => AsyncTest.Run(async () =>
 		{
 			var storage = new FileStorage(_directory);
 			Touch("b.save.tmp");
@@ -157,7 +157,7 @@ namespace Saesentsessis.Persistence.Tests
 		});
 #else
 		[Test]
-		public void FileStorage_TheListingFlag_NeedsSafeConcurrency()
+		public void FileStorage_LeftoverFlagWithoutSafeConcurrency_Throws()
 		{
 			Assert.Throws<NotSupportedException>(() => new FileStorage(_directory, null, deleteLeftoversWhenListing: true));
 			Assert.DoesNotThrow(() => new FileStorage(_directory));
@@ -165,7 +165,7 @@ namespace Saesentsessis.Persistence.Tests
 #endif
 
 		[UnityTest]
-		public IEnumerator TransformStorage_ForwardsTheCleanUp() => AsyncTest.Run(async () =>
+		public IEnumerator DeleteLeftoversAsync_TransformStorage_ForwardsToTheInnerStorage() => AsyncTest.Run(async () =>
 		{
 			Touch("a.save.tmp");
 
@@ -181,7 +181,7 @@ namespace Saesentsessis.Persistence.Tests
 		#region SaveManager over MultiFileSaveLayout
 
 		[UnityTest]
-		public IEnumerator MultiFile_DeletesShardFilesNoEnvelopeNames_AndNothingElse() => AsyncTest.Run(async () =>
+		public IEnumerator DeleteLeftoversAsync_MultiFile_DeletesOnlyShardFilesNoEnvelopeNames() => AsyncTest.Run(async () =>
 		{
 			var storage = new MemoryStorage();
 
@@ -205,7 +205,7 @@ namespace Saesentsessis.Persistence.Tests
 		});
 
 		[UnityTest]
-		public IEnumerator MultiFile_KeepsTheFilesAKeptVersionNames() => AsyncTest.Run(async () =>
+		public IEnumerator DeleteLeftoversAsync_MultiFileKeptVersion_KeepsTheFilesItNames() => AsyncTest.Run(async () =>
 		{
 			var storage = new MemoryStorage();
 
@@ -227,7 +227,7 @@ namespace Saesentsessis.Persistence.Tests
 		});
 
 		[UnityTest]
-		public IEnumerator MultiFile_ADamagedEnvelope_LeavesTheSlotAlone([Values(false, true)] bool version) => AsyncTest.Run(async () =>
+		public IEnumerator DeleteLeftoversAsync_MultiFileDamagedEnvelope_LeavesTheSlotAlone([Values(false, true)] bool version) => AsyncTest.Run(async () =>
 		{
 			var storage = new MemoryStorage();
 
@@ -250,7 +250,7 @@ namespace Saesentsessis.Persistence.Tests
 		});
 
 		[UnityTest]
-		public IEnumerator MultiFile_ASlotWithoutEnvelopes_LosesAllItsShardFiles() => AsyncTest.Run(async () =>
+		public IEnumerator DeleteLeftoversAsync_MultiFileSlotWithoutEnvelopes_DeletesAllItsShardFiles() => AsyncTest.Run(async () =>
 		{
 			var storage = new MemoryStorage();
 
@@ -266,7 +266,7 @@ namespace Saesentsessis.Persistence.Tests
 		});
 
 		[UnityTest]
-		public IEnumerator MultiFile_OverFileStorage_DeletesBothKinds() => AsyncTest.Run(async () =>
+		public IEnumerator DeleteLeftoversAsync_MultiFileOverFileStorage_DeletesBothKinds() => AsyncTest.Run(async () =>
 		{
 			using (var writer = CreateManager("multi-file", new FileStorage(_directory)))
 				await writer.SaveAsync(Slot, Shards((A, 1), (B, 1)));
@@ -283,7 +283,7 @@ namespace Saesentsessis.Persistence.Tests
 		});
 
 		[UnityTest]
-		public IEnumerator SingleFile_HasNoLeftoversOfItsOwn() => AsyncTest.Run(async () =>
+		public IEnumerator DeleteLeftoversAsync_SingleFileWithoutLeftovers_DeletesNothing() => AsyncTest.Run(async () =>
 		{
 			var storage = new MemoryStorage();
 			using var manager = CreateManager("single-file", storage);
@@ -298,7 +298,7 @@ namespace Saesentsessis.Persistence.Tests
 
 #if ENABLE_PERSISTENCE_SAFE_CONCURRENCY
 		[UnityTest]
-		public IEnumerator DuringASave_TheSavesNewFilesStay() => AsyncTest.Run(async () =>
+		public IEnumerator DeleteLeftoversAsync_DuringASave_KeepsTheSavesNewFiles() => AsyncTest.Run(async () =>
 		{
 			var memory = new MemoryStorage();
 
@@ -320,7 +320,7 @@ namespace Saesentsessis.Persistence.Tests
 		});
 #else
 		[UnityTest]
-		public IEnumerator DuringASave_ItThrows() => AsyncTest.Run(async () =>
+		public IEnumerator DeleteLeftoversAsync_DuringASaveWithoutSafeConcurrency_Throws() => AsyncTest.Run(async () =>
 		{
 			var storage = new FaultInjectingStorage(new MemoryStorage()).Delay(Kind.Write, 50);
 			using var manager = CreateManager("multi-file", storage);
@@ -348,7 +348,7 @@ namespace Saesentsessis.Persistence.Tests
 		private void Touch(string relative)
 		{
 			var path = Path.Combine(_directory, relative);
-			Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+			Directory.CreateDirectory(Path.GetDirectoryName(path));
 			File.WriteAllBytes(path, Bytes);
 		}
 
@@ -404,21 +404,23 @@ namespace Saesentsessis.Persistence.Tests
 		/// <summary>The real file system, except that every rename fails: a write stops with its <c>.tmp</c> written.</summary>
 		private sealed class FailingMoves : IFileOperations
 		{
-			public bool FileExists(string path) => SystemFileOperations.Instance.FileExists(path);
+			public bool FileExists(string path) => PlatformFileOperations.Instance.FileExists(path);
 
-			public bool DirectoryExists(string path) => SystemFileOperations.Instance.DirectoryExists(path);
+			public bool DirectoryExists(string path) => PlatformFileOperations.Instance.DirectoryExists(path);
 
-			public long FileLength(string path) => SystemFileOperations.Instance.FileLength(path);
+			public long FileLength(string path) => PlatformFileOperations.Instance.FileLength(path);
 
-			public void CreateDirectory(string path) => SystemFileOperations.Instance.CreateDirectory(path);
+			public void CreateDirectory(string path) => PlatformFileOperations.Instance.CreateDirectory(path);
 
-			public void WriteAndFlush(string path, ReadOnlySpan<byte> data) => SystemFileOperations.Instance.WriteAndFlush(path, data);
+			public void WriteAndFlush(string path, ReadOnlySpan<byte> data)
+				=> PlatformFileOperations.Instance.WriteAndFlush(path, data);
 
-			public void CopyAndFlush(string source, string destination) => SystemFileOperations.Instance.CopyAndFlush(source, destination);
+			public void CopyAndFlush(string source, string destination)
+				=> PlatformFileOperations.Instance.CopyAndFlush(source, destination);
 
 			public void Move(string source, string destination) => throw new IOException("Injected: the rename failed.");
 
-			public void Delete(string path) => SystemFileOperations.Instance.Delete(path);
+			public void Delete(string path) => PlatformFileOperations.Instance.Delete(path);
 		}
 
 		#endregion

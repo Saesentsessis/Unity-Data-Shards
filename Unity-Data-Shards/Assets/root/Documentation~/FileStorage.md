@@ -69,6 +69,27 @@ A crash at any step leaves a readable save: before step 2 the old file is untouc
 read finds no live file, restores `<file>.bak` and loads the previous save. A stale `.bak` or `.tmp` from an earlier
 crash never blocks a later write. `ExistsAsync` counts a `.bak` as a save, and `DeleteAsync` removes all three files.
 
+### Allocations
+
+`FileStorage` calls the OS directly, so reading, writing, renaming and deleting a file allocate no managed memory, and
+a write goes from the save's memory to the file with no copy:
+
+| Platform | Through |
+|---|---|
+| Windows (Editor and players) | kernel32 |
+| Android | libc |
+| macOS, Linux (Editors and players) | the C library's non-variadic functions (`fopen`, `fwrite`, `rename`...) |
+| iOS, WebGL | a C source plug-in the package ships (`Runtime/Plugins/Native/PersistenceFileIO.c`), compiled into the player by Xcode or Emscripten |
+| Consoles, UWP | `System.IO` |
+
+`System.IO` allocates about 0.9 KB per call on Unity's runtimes (path handling) and 3.6 KB per opened file, so one
+crash-safe write costs about 10 KB of garbage where it is still used. Paths too long for the classic Windows APIs
+(260 characters) or for a 1 KB UTF-8 buffer elsewhere fall back to `System.IO` too.
+
+iOS and WebGL go through a plug-in because `open` is variadic: Apple's arm64 ABI passes variadic arguments on the
+stack and WebAssembly through a memory pointer, so neither can call it through a plain P/Invoke. macOS uses only
+non-variadic functions for the same reason.
+
 ### Leftovers
 
 A crash while the `.tmp` is written leaves it beside the untouched save, and a crash right after step 3's rename
@@ -173,13 +194,14 @@ extension defaults to `save` (see [Descriptors](Descriptors.md)).
 | Member                             | Description                                                                                                                                                                  |
 |------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `TryReadAsync(key, allocator, ct)` | Reads the file into a new `NativeArray`, restoring a `.bak` first if the live file is missing. `Found == false` for a missing or empty file. The caller disposes the result. |
-| `WriteAsync(key, data, ct)`        | Writes `data` with the tmp/bak sequence, on a pool thread. Doesn't copy: `data` must stay valid until the task completes.                                                    |
+| `WriteAsync(key, data, ct)`        | Writes `data` with the tmp/bak sequence, on a pool thread. Doesn't copy it first: `data` must stay valid until the task completes. `FileStream` passes it through a pooled 80 KB buffer.   |
 | `ExistsAsync(key, ct)`             | Whether the file or its `.bak` exists.                                                                                                                                       |
 | `DeleteAsync(key, ct)`             | Deletes the file and its `.bak` and `.tmp`. Folders, even empty ones, are left in place.                                                                                     |
 | `MoveAsync(source, destination, ct)` | `IMovableStorage`: renames the file, replacing `destination`. False when `source` has no file.                                                                          |
 | `CopyAsync(source, destination, ct)` | `IMovableStorage`: copies the file on disk, replacing `destination`. False when `source` has no file.                                                                   |
 | `WriteKeepingPreviousAsync(key, data, previousKey, ct)` | `IMovableStorage`: the crash-safe write, renaming the previous file to `previousKey`. Returns whether there was one.                                  |
 | `DeleteLeftoversAsync(ct)`         | `ICleanableStorage`: deletes the `.tmp` files and stale `.bak` files crashes left; returns how many (see [Leftovers](#leftovers)). |
+| `TryRead`, `Write`, `WriteKeepingPrevious`, `Move`, `Delete`, `Populate` | `ISynchronousStorage`: the same operations on the calling thread, for [immediate saves](SaveManager.md#saving-immediately). Not on WebGL (`SupportsSynchronous` is false there). A file whose lock stays held for 100 ms throws `StorageBusyException`. |
 | `PopulateAsync(destination, ct)`   | `IListableStorage`: appends one `StorageKeyInfo` (key, size, last write time) per save file under the root and returns how many it added. Doesn't clear `destination`.       |
 | `Dispose()`                        | Clears the path cache. The process-wide file locks stay, since other storages may share them.                                                                                |
 

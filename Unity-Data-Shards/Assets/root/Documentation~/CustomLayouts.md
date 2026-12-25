@@ -156,6 +156,10 @@ same format as the live save, so every reader of a save reads it too; move and c
 the slot's versions, and your `ISlotKeyMapper` should fold version keys into their slot
 (`SlotVersionNames.TryGetVersionKey`).
 
+`WriteKeepingPreviousAsync(LayoutWrite write, ct)` takes the save in one struct: what `WriteAsync` gets (`Slot`,
+`Envelope`, `Payload`, `Ranges`) and `KeepPreviousAs`, the version the previous save becomes. The caller owns the
+arrays, as with `WriteAsync`.
+
 ### ISlotMetadataLayout
 
 Implement it to store a save's optional [metadata file](SlotMetadata.md). `SaveManager` calls `CommitMetadataAsync`
@@ -164,6 +168,14 @@ when the previous save was kept, then write the new file there, or remove it whe
 `MetadataKey(slot, version)` along with your versions, and read files back in `ReadMetadataAsync`. The envelope already
 carries the file's hash and length, so a reader can check a file against its save. A failure in `CommitMetadataAsync`
 is logged and reported in `SaveResult`, never thrown to the caller of the save.
+
+### ISynchronousSaveLayout
+
+Implement it so `SaveManager.TrySaveImmediately` works with your layout: `Write(in LayoutWrite write)` writes what
+`WriteAsync` would (or `WriteKeepingPreviousAsync`, when `write.KeepPreviousAs` isn't null), through
+`StorageKeyOperations.AsSynchronous(storage)`, and `CommitMetadata` does what `CommitMetadataAsync` does.
+`SupportsSynchronous` is whether your storage's synchronous members work here. Clean-up that isn't needed for the save
+to be whole may wait for the slot's next save.
 
 ### Slot names
 

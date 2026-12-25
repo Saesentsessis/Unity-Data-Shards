@@ -79,7 +79,7 @@ namespace Saesentsessis.Persistence.Layout
 		/// </summary>
 		public TaskType CommitAsync(string slot, NativeArray<byte> metadata, string keptAs, CancellationToken cancellation)
 		{
-			var live = SlotVersionNames.MetadataKey(slot);
+			string live = SlotVersionNames.MetadataKey(slot);
 
 			// The steady state of a game without metadata: nothing to move, nothing to remove.
 			if ((metadata.IsCreated == false || metadata.Length == 0) && IsAbsent(slot, live)
@@ -104,6 +104,59 @@ namespace Saesentsessis.Persistence.Layout
 			}
 
 			await DeleteAsync(slot, live, cancellation);
+		}
+
+		/// <summary>
+		/// <see cref="CommitAsync"/> through <paramref name="storage"/>'s synchronous members (the same storage as
+		/// this instance's): the same steps and the same knowledge of which files exist.
+		/// </summary>
+		public void Commit(ISynchronousStorage storage, string slot, NativeArray<byte> metadata, string keptAs)
+		{
+			string live = SlotVersionNames.MetadataKey(slot);
+			bool hasMetadata = metadata.IsCreated && metadata.Length > 0;
+
+			if (hasMetadata == false && IsAbsent(slot, live)
+				&& (keptAs == null || IsAbsent(slot, SlotVersionNames.MetadataKey(slot, keptAs))))
+				return;
+
+			if (keptAs != null)
+				MoveOrClear(storage, slot, live, SlotVersionNames.MetadataKey(slot, keptAs));
+
+			if (hasMetadata)
+			{
+				// Known before the write, as in CommitSlowAsync.
+				_known[live] = true;
+				storage.Write(live, metadata);
+				return;
+			}
+
+			Delete(storage, slot, live);
+		}
+
+		private void Delete(ISynchronousStorage storage, string slot, string key)
+		{
+			if (IsAbsent(slot, key))
+				return;
+
+			storage.Delete(key);
+			_known[key] = false;
+		}
+
+		private void MoveOrClear(ISynchronousStorage storage, string slot, string source, string destination)
+		{
+			if (IsAbsent(slot, source))
+			{
+				Delete(storage, slot, destination);
+				return;
+			}
+
+			bool moved = storage.Move(source, destination);
+			_known[source] = false;
+
+			if (moved)
+				_known[destination] = true;
+			else
+				Delete(storage, slot, destination);
 		}
 
 		/// <summary>Records what an envelope the layout read says about its metadata file (<paramref name="version"/> null: the live save).</summary>

@@ -41,11 +41,10 @@ namespace Saesentsessis.Persistence.Core
 	{
 		/// <summary>
 		/// <see cref="ISaveLayout.WriteAsync"/>, keeping the save the slot held before as
-		/// <paramref name="keepPreviousAs"/> (replacing that version). Returns whether there was a
+		/// <see cref="LayoutWrite.KeepPreviousAs"/> (replacing that version). Returns whether there was a
 		/// previous save to keep.
 		/// </summary>
-		BoolTask WriteKeepingPreviousAsync(string slot, string keepPreviousAs, SaveEnvelope envelope,
-			NativeArray<byte> payload, NativeArray<ShardBlobRange> ranges, CancellationToken cancellation = default);
+		BoolTask WriteKeepingPreviousAsync(LayoutWrite write, CancellationToken cancellation = default);
 
 		/// <summary>
 		/// <see cref="ISaveLayout.ReadAsync"/> of a kept version. Throws

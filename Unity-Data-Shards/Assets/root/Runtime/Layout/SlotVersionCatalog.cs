@@ -62,8 +62,43 @@ namespace Saesentsessis.Persistence.Layout
 				return;
 
 			throw new NotSupportedException(
-				$"[SlotVersionCatalog] Backup '{version}' needs a storage that can list its keys, and {storage.GetType().Name} " +
-				$"can't here. Only '{SlotVersionNames.Previous}' can be kept over it.");
+				$"[SlotVersionCatalog] Backup '{version}' needs a storage that can list its keys, and " +
+				$"{storage.GetType().Name} can't here. Only '{SlotVersionNames.Previous}' can be kept over it.");
+		}
+
+		/// <summary><see cref="ThrowIfBackupUnsupportedAsync"/> through the storage's synchronous members.</summary>
+		public void ThrowIfBackupUnsupported(ISynchronousStorage storage, string version)
+		{
+			if (version == null || version == SlotVersionNames.Previous || CanList(storage))
+				return;
+
+			throw new NotSupportedException(
+				$"[SlotVersionCatalog] Backup '{version}' needs a storage that can list its keys, and " +
+				$"{storage.GetType().Name} can't here. Only '{SlotVersionNames.Previous}' can be kept over it.");
+		}
+
+		private bool CanList(ISynchronousStorage storage)
+		{
+			if (_canList != 0)
+				return _canList == 1;
+
+			var keys = ListPool<StorageKeyInfo>.Get();
+
+			try
+			{
+				storage.Populate(keys);
+				_canList = 1;
+			}
+			catch (NotSupportedException)
+			{
+				_canList = 2;
+			}
+			finally
+			{
+				ListPool<StorageKeyInfo>.Release(keys);
+			}
+
+			return _canList == 1;
 		}
 
 		private async BoolTask CanListAsync(IStorage storage, CancellationToken cancellation)

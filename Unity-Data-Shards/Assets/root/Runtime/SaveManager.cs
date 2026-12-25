@@ -5,6 +5,7 @@ using System.Collections.Concurrent;
 #endif
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using Saesentsessis.Persistence.Buffers;
 using Saesentsessis.Persistence.Core;
@@ -38,7 +39,7 @@ namespace Saesentsessis.Persistence
 		private const int MinArenaCapacity = 16 * 1024;
 
 		// Cached: a lambda passed to ConditionalWeakTable.GetValue would be a new delegate per call.
-		private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<object, LastSlot>.CreateValueCallback CreateLastSlot
+		private static readonly ConditionalWeakTable<object, LastSlot>.CreateValueCallback CreateLastSlot
 			= static _ => new LastSlot();
 
 		private readonly IPipeline _pipeline;
@@ -77,7 +78,7 @@ namespace Saesentsessis.Persistence
 		// then to slot B, is clean for B only: the save to B cleared the flags of shards A never received, so A
 		// must not trust them. Keyed weakly by the list; thread-safe; the holder is reused, so a list's later
 		// saves allocate nothing.
-		private readonly System.Runtime.CompilerServices.ConditionalWeakTable<object, LastSlot> _listSlots = new();
+		private readonly ConditionalWeakTable<object, LastSlot> _listSlots = new();
 
 		// Disposal is deferred while anything is in flight: an operation that has started keeps
 		// reading the cached envelope, the slot's range buffer and the layout until it returns, so
@@ -106,6 +107,18 @@ namespace Saesentsessis.Persistence
 			_migrations = migrations;
 			migrations?.BindSerializer(serializer);
 		}
+
+		/// <summary>Whether the layout keeps versions (<see cref="IVersionedSaveLayout"/>).</summary>
+		public bool SupportsVersions => _pipeline.Versions != null;
+
+		/// <summary>Whether the layout stores metadata files (<see cref="ISlotMetadataLayout"/>).</summary>
+		public bool SupportsMetadata => _pipeline.Metadata != null;
+
+		/// <summary>
+		/// Whether <see cref="TrySaveImmediately"/> works: the layout implements <see cref="ISynchronousSaveLayout"/>
+		/// and its storage's synchronous members work on this platform (not on WebGL, not over Cloud Save).
+		/// </summary>
+		public bool SupportsImmediateSave => _pipeline.Synchronous != null && _pipeline.Synchronous.SupportsSynchronous;
 
 		/// <summary>
 		/// Serializes and persists the given shards. Only dirty shards are written unless the layout
@@ -143,7 +156,14 @@ namespace Saesentsessis.Persistence
 			CancellationToken cancellation = default)
 		{
 			EnsureSlotIsValid(slot);
+			ThrowIfOptionsUnsupported(options);
 
+			return SaveCoreAsync(slot, shards, options.KeepPreviousAs, options.Metadata, cancellation);
+		}
+
+		// Never [Conditional]: caller input.
+		private void ThrowIfOptionsUnsupported(in SaveOptions options)
+		{
 			if (options.KeepPreviousAs != null)
 			{
 				SlotVersionNames.ThrowIfInvalid(options.KeepPreviousAs, nameof(options));
@@ -152,14 +172,12 @@ namespace Saesentsessis.Persistence
 
 			if (options.Metadata.IsEmpty == false)
 				RequireMetadata();
-
-			return SaveCoreAsync(slot, shards, options.KeepPreviousAs, options.Metadata, cancellation);
 		}
 
 		private async SaveResultTask SaveCoreAsync(string slot, IReadOnlyList<IDataShard> shards, string keepPreviousAs,
 			ReadOnlyMemory<byte> metadata, CancellationToken cancellation)
 		{
-			var count = shards.Count;
+			int count = shards.Count;
 
 			// Counted only once nothing above can throw: an operation that enters must reach the
 			// finally below, or the count never returns to zero and a later Dispose releases nothing.
@@ -168,11 +186,11 @@ namespace Saesentsessis.Persistence
 			// The bit array that receives the blob set, allocated before the gate; the set itself is
 			// captured inside it, synchronously, before the pipeline hops to the thread pool.
 			// An empty shard set skips the scan and the bit array entirely.
-			var snapshot = count > 0 ? new NativeBitArray(count, Allocator.Persistent) : default;
+			NativeBitArray snapshot = count > 0 ? new NativeBitArray(count, Allocator.Persistent) : default;
 			var envelope = default(SaveEnvelope);
-			var releaseEnvelope = false;
+			bool releaseEnvelope = false;
 			bool kept;
-			var metadataSaved = true;
+			bool metadataSaved = true;
 
 			// The metadata bytes reach the layout as a native view over the caller's memory, pinned for the
 			// save: no copy. Taken inside the try, so a pin that throws still leaves the operation.
@@ -182,68 +200,229 @@ namespace Saesentsessis.Persistence
 			// Entering can fail — a cancelled wait, or the overlap detector refusing a second
 			// operation — and a gate that was never entered must not be exited: that would release
 			// the hold of whichever operation does own the slot.
-			var entered = false;
+			bool entered = false;
 
 			try
 			{
-				var metadataHash = 0UL;
-
-				if (metadata.IsEmpty == false)
-				{
-					pin = metadata.Pin();
-					metadataView = ViewOf(pin, metadata.Length);
-					metadataHash = EnvelopeCodec.Hash(metadata.Span);
-				}
+				ulong metadataHash = PinMetadata(metadata, ref pin, ref metadataView);
 
 				await _slotGate.EnterAsync(slot, cancellation);
 				entered = true;
 
-				// Inside the gate: the layout's view of what it holds is only stable while nothing
-				// else is committing to this slot.
-				var blobCount = CaptureBlobSet(slot, shards, snapshot,
-					_pipeline.RequiresFullSnapshot, IsOrigin(slot, shards) ? _pipeline.Incremental : null);
-
-				envelope = GetOrBuildEnvelope(slot, shards, out releaseEnvelope);
-				envelope.TimestampUtc = DateTime.UtcNow.Ticks;
-
-				// On this save's copy only: the cached envelope never carries a save's metadata reference.
-				envelope.MetadataLength = metadata.Length;
-				envelope.MetadataHash = metadataHash;
-				
+				envelope = BeginSave(slot, shards, snapshot, metadata.Length, metadataHash, out int blobCount,
+					out releaseEnvelope);
 				kept = await _pipeline.SaveAsync(slot, keepPreviousAs, envelope, shards, snapshot, blobCount, cancellation);
-
-				// Success: clear dirty state only for shards that were actually captured.
-				for (var i = 0; i < count; i++)
-					if (snapshot.IsSet(i))
-						shards[i].ClearDirty();
-
-				SetOrigin(slot, shards);
+				CompleteSave(slot, shards, snapshot, count);
 
 				// The save is committed and its bookkeeping done. The metadata file follows; nothing here can
 				// make the save fail any more.
 				if (_pipeline.Metadata != null)
-					metadataSaved = await CommitMetadataAsync(_pipeline.Metadata, slot, metadataView, kept ? keepPreviousAs : null);
+					metadataSaved = await CommitMetadataAsync(_pipeline.Metadata, slot, metadataView,
+						kept ? keepPreviousAs : null);
 			}
 			finally
 			{
-				if (snapshot.IsCreated)
-					snapshot.Dispose();
-
-				ReleaseView(metadataView);
-				pin.Dispose();
-
-				if (releaseEnvelope)
-					ReleaseEnvelope(envelope);
-
-				if (entered)
-					_slotGate.Exit(slot);
-
-				// Last: everything this save borrowed from the manager has been handed back.
-				LeaveOperation();
+				EndSave(slot, snapshot, metadataView, pin, envelope, releaseEnvelope, entered);
 			}
 
 			return new SaveResult(kept, metadataSaved);
 		}
+
+		/// <summary>
+		/// Pins the caller's metadata for the save and views it as native memory; returns its hash (0 without).
+		/// </summary>
+		private static ulong PinMetadata(ReadOnlyMemory<byte> metadata, ref MemoryHandle pin, ref NativeArray<byte> view)
+		{
+			if (metadata.IsEmpty)
+				return 0UL;
+
+			pin = metadata.Pin();
+			view = ViewOf(pin, metadata.Length);
+			return EnvelopeCodec.Hash(metadata.Span);
+		}
+
+		/// <summary>
+		/// Inside the slot's gate, before anything is written: captures the shards to write into
+		/// <paramref name="snapshot"/> and returns this save's envelope. The layout's view of what it holds is only
+		/// stable while nothing else is committing to this slot.
+		/// </summary>
+		private SaveEnvelope BeginSave(string slot, IReadOnlyList<IDataShard> shards, NativeBitArray snapshot,
+			int metadataLength, ulong metadataHash, out int blobCount, out bool releaseEnvelope)
+		{
+			blobCount = CaptureBlobSet(slot, shards, snapshot,
+				_pipeline.RequiresFullSnapshot, IsOrigin(slot, shards) ? _pipeline.Incremental : null);
+
+			SaveEnvelope envelope = GetOrBuildEnvelope(slot, shards, out releaseEnvelope);
+			envelope.TimestampUtc = DateTime.UtcNow.Ticks;
+
+			// On this save's copy only: the cached envelope never carries a save's metadata reference.
+			envelope.MetadataLength = metadataLength;
+			envelope.MetadataHash = metadataHash;
+			return envelope;
+		}
+
+		/// <summary>
+		/// After the layout committed: clears the dirty state of the shards that were captured, and records the
+		/// origin. <paramref name="count"/> is the shard count captured at the start: the caller's list may have
+		/// grown since.
+		/// </summary>
+		private void CompleteSave(string slot, IReadOnlyList<IDataShard> shards, NativeBitArray snapshot, int count)
+		{
+			for (int i = 0; i < count; i++)
+				if (snapshot.IsSet(i))
+					shards[i].ClearDirty();
+
+			SetOrigin(slot, shards);
+		}
+
+		/// <summary>
+		/// Hands back everything a save borrowed, whatever happened, and leaves the gate and the operation.
+		/// </summary>
+		private void EndSave(string slot, NativeBitArray snapshot, NativeArray<byte> metadataView, MemoryHandle pin,
+			in SaveEnvelope envelope, bool releaseEnvelope, bool entered)
+		{
+			if (snapshot.IsCreated)
+				snapshot.Dispose();
+
+			ReleaseView(metadataView);
+			pin.Dispose();
+
+			if (releaseEnvelope)
+				ReleaseEnvelope(envelope);
+
+			if (entered)
+				_slotGate.Exit(slot);
+
+			// Last: everything this save borrowed from the manager has been handed back.
+			LeaveOperation();
+		}
+
+		#region Immediate saves
+
+		/// <summary>
+		/// Saves before returning: the shards are serialized on the calling thread and the layout writes through
+		/// its storage's synchronous members (<see cref="ISynchronousSaveLayout"/>,
+		/// <see cref="ISynchronousStorage"/>). For the moments no later frame is guaranteed: the application pausing
+		/// (on mobile, the OS may end it in the background) or quitting. Otherwise the same as
+		/// <see cref="SaveAsync(string, IReadOnlyList{IDataShard}, SaveOptions, CancellationToken)"/>.
+		/// </summary>
+		/// <remarks>
+		/// <para>
+		/// Returns false, leaving the save as it was, when it would overlap another operation, which may need this
+		/// thread to finish, so waiting for it could never end: under <c>ENABLE_PERSISTENCE_SAFE_CONCURRENCY</c> when
+		/// another operation holds the slot or one of its files; without it, when any other operation of this
+		/// manager is in flight (the slot locks don't exist there, so this is the only check). Save asynchronously
+		/// then, or try again. <c>MultiFileSaveLayout</c> may leave new shard files of the refused save behind; nothing
+		/// names them, and a later save or <c>DeleteLeftoversAsync</c> removes them.
+		/// </para>
+		/// <para>
+		/// The calling thread does all the work: serialization, the layout and the storage. Keep the save small on a
+		/// thread with a deadline (Android gives pausing little time). A slot's first save per manager also lists the
+		/// storage and reads its versions' envelopes. <c>MultiFileSaveLayout</c> deletes what the previous commit
+		/// replaced rather than what this one does. <c>PlayerPrefsStorage</c> needs the main thread.
+		/// </para>
+		/// </remarks>
+		/// <exception cref="NotSupportedException">
+		/// The layout or its storage has no synchronous write here (<see cref="SupportsImmediateSave"/>).
+		/// </exception>
+		public bool TrySaveImmediately(string slot, IReadOnlyList<IDataShard> shards, SaveOptions options,
+			out SaveResult result)
+		{
+			EnsureSlotIsValid(slot);
+			ThrowIfOptionsUnsupported(options);
+			ISynchronousSaveLayout layout = RequireImmediateSave();
+
+			if (shards == null)
+				throw new ArgumentNullException(nameof(shards));
+
+			result = default;
+			int count = shards.Count;
+			EnterOperation();
+
+			NativeBitArray snapshot = count > 0 ? new NativeBitArray(count, Allocator.Persistent) : default;
+			var envelope = default(SaveEnvelope);
+			bool releaseEnvelope = false;
+			var pin = default(MemoryHandle);
+			var metadataView = default(NativeArray<byte>);
+			bool entered = false;
+
+			try
+			{
+				if (IsAnotherOperationInFlight())
+					return false;
+
+				ReadOnlyMemory<byte> metadata = options.Metadata;
+				ulong metadataHash = PinMetadata(metadata, ref pin, ref metadataView);
+
+				if (_slotGate.TryEnter(slot) == false)
+					return false;
+
+				entered = true;
+				envelope = BeginSave(slot, shards, snapshot, metadata.Length, metadataHash, out int blobCount,
+					out releaseEnvelope);
+				bool kept;
+
+				try
+				{
+					kept = _pipeline.SaveImmediately(slot, options.KeepPreviousAs, envelope, shards, snapshot, blobCount);
+				}
+				catch (StorageBusyException)
+				{
+					// Nothing committed: the layouts write their commit point last.
+					return false;
+				}
+
+				CompleteSave(slot, shards, snapshot, count);
+
+				bool metadataSaved = _pipeline.Metadata == null
+					|| CommitMetadataImmediately(layout, slot, metadataView, kept ? options.KeepPreviousAs : null);
+
+				result = new SaveResult(kept, metadataSaved);
+				return true;
+			}
+			finally
+			{
+				EndSave(slot, snapshot, metadataView, pin, envelope, releaseEnvelope, entered);
+			}
+		}
+
+		// Without safe concurrency nothing locks a slot or a file, so an immediate save can only tell that it might
+		// overlap: any other operation of this manager counts. This operation is counted already.
+		private bool IsAnotherOperationInFlight()
+		{
+#if ENABLE_PERSISTENCE_SAFE_CONCURRENCY
+			return false;
+#else
+			return Volatile.Read(ref _operationsInFlight) > 1;
+#endif
+		}
+
+		// Never [Conditional]: caller input.
+		private ISynchronousSaveLayout RequireImmediateSave()
+			=> SupportsImmediateSave
+				? _pipeline.Synchronous
+				: throw new NotSupportedException("[SaveManager] This layout or its storage can't save " +
+					"synchronously here (SupportsImmediateSave is false).");
+
+		/// <summary><see cref="CommitMetadataAsync"/> on the calling thread: never throws, logs a failure.</summary>
+		private static bool CommitMetadataImmediately(ISynchronousSaveLayout layout, string slot,
+			NativeArray<byte> metadata, string keptAs)
+		{
+			try
+			{
+				layout.CommitMetadata(slot, metadata, keptAs);
+				return true;
+			}
+			catch (Exception exception)
+			{
+				UnityEngine.Debug.LogWarning(
+					$"[SaveManager] Slot '{slot}' was saved, but its metadata file couldn't be updated; it reads as " +
+					$"stale until the next save. {exception.GetType().Name}: {exception.Message}");
+				return false;
+			}
+		}
+
+		#endregion
 
 		/// <summary>
 		/// The metadata step after a committed save: without the caller's token (cancelling now would only
@@ -260,8 +439,8 @@ namespace Saesentsessis.Persistence
 			catch (Exception exception)
 			{
 				UnityEngine.Debug.LogWarning(
-					$"[SaveManager] Slot '{slot}' was saved, but its metadata file couldn't be updated; it reads as stale " +
-					$"until the next save. {exception.GetType().Name}: {exception.Message}");
+					$"[SaveManager] Slot '{slot}' was saved, but its metadata file couldn't be updated; it reads as " +
+					$"stale until the next save. {exception.GetType().Name}: {exception.Message}");
 				return false;
 			}
 		}
@@ -581,9 +760,6 @@ namespace Saesentsessis.Persistence
 			}
 		}
 
-		/// <summary>Whether the layout stores metadata files (<see cref="ISlotMetadataLayout"/>).</summary>
-		public bool SupportsMetadata => _pipeline.Metadata != null;
-
 		private ISlotMetadataLayout RequireMetadata()
 			=> _pipeline.Metadata ?? throw new NotSupportedException(
 				"[SaveManager] The layout doesn't implement ISlotMetadataLayout, so it can't store metadata files.");
@@ -608,9 +784,6 @@ namespace Saesentsessis.Persistence
 					Unity.Collections.LowLevel.Unsafe.NativeArrayUnsafeUtility.GetAtomicSafetyHandle(view));
 #endif
 		}
-
-		/// <summary>Whether the layout keeps versions (<see cref="IVersionedSaveLayout"/>).</summary>
-		public bool SupportsVersions => _pipeline.Versions != null;
 
 		// Never [Conditional]: a version call on a layout without versions is caller input.
 		private IVersionedSaveLayout RequireVersions()
@@ -711,25 +884,20 @@ namespace Saesentsessis.Persistence
 		/// is the last one the list was loaded from or saved to.
 		/// </summary>
 		private bool IsOrigin(string slot, IReadOnlyList<IDataShard> shards)
-			=> _slotOrigins.TryGetValue(slot, out var origin) && origin.TryGetTarget(out var target) && ReferenceEquals(target, shards)
-				&& _listSlots.TryGetValue(shards, out var last) && string.Equals(last.Slot, slot);
+			=> _slotOrigins.TryGetValue(slot, out WeakReference<object> origin)
+				&& origin.TryGetTarget(out object target) && ReferenceEquals(target, shards)
+				&& _listSlots.TryGetValue(shards, out LastSlot last) && string.Equals(last.Slot, slot);
 
 		// Reuses the slot's WeakReference and the list's holder: the steady state (one list saved to one slot)
 		// allocates nothing.
 		private void SetOrigin(string slot, object shards)
 		{
-			if (_slotOrigins.TryGetValue(slot, out var origin))
+			if (_slotOrigins.TryGetValue(slot, out WeakReference<object> origin))
 				origin.SetTarget(shards);
 			else
 				_slotOrigins[slot] = new WeakReference<object>(shards);
 
 			_listSlots.GetValue(shards, CreateLastSlot).Slot = slot;
-		}
-
-		/// <summary>The slot a list was last loaded into or saved from. A class: the weak table's value.</summary>
-		private sealed class LastSlot
-		{
-			public string Slot;
 		}
 
 		/// <summary>
@@ -738,7 +906,8 @@ namespace Saesentsessis.Persistence
 		/// </summary>
 		internal void TransferOrigin(string slot, object from, object to)
 		{
-			if (_slotOrigins.TryGetValue(slot, out var origin) && origin.TryGetTarget(out var target) && ReferenceEquals(target, from))
+			if (_slotOrigins.TryGetValue(slot, out WeakReference<object> origin) && origin.TryGetTarget(out object target)
+				&& ReferenceEquals(target, from))
 			{
 				origin.SetTarget(to);
 				_listSlots.GetValue(to, CreateLastSlot).Slot = slot;
@@ -1129,6 +1298,12 @@ namespace Saesentsessis.Persistence
 			_pipeline.ValidateSlot(slot);
 		}
 		
+		/// <summary>The slot a list was last loaded into or saved from. A class: the weak table's value.</summary>
+		private sealed class LastSlot
+		{
+			public string Slot;
+		}
+
 		private interface IPipeline : IDisposable
 		{
 			bool RequiresFullSnapshot { get; }
@@ -1144,6 +1319,13 @@ namespace Saesentsessis.Persistence
 
 			/// <summary>The layout's leftover clean-up, or null when it has none.</summary>
 			ICleanableSaveLayout Cleanup { get; }
+
+			/// <summary>The layout's synchronous write, or null when it has none.</summary>
+			ISynchronousSaveLayout Synchronous { get; }
+
+			/// <summary><see cref="SaveAsync"/> on the calling thread, through <see cref="Synchronous"/>.</summary>
+			bool SaveImmediately(string slot, string keepPreviousAs, in SaveEnvelope envelope,
+				IReadOnlyList<IDataShard> shards, NativeBitArray snapshot, int blobCount);
 
 			void ValidateSlot(string slot);
 
@@ -1184,6 +1366,7 @@ namespace Saesentsessis.Persistence
 			private readonly IVersionedSaveLayout _versions;
 			private readonly ISlotMetadataLayout _metadata;
 			private readonly ICleanableSaveLayout _cleanup;
+			private readonly ISynchronousSaveLayout _synchronous;
 
 			public UnmanagedPipeline(ISerializer serializer, ISaveLayout layout)
 			{
@@ -1193,6 +1376,7 @@ namespace Saesentsessis.Persistence
 				_versions = layout as IVersionedSaveLayout;
 				_metadata = layout as ISlotMetadataLayout;
 				_cleanup = layout as ICleanableSaveLayout;
+				_synchronous = layout as ISynchronousSaveLayout;
 
 				WarnIfIncrementalWithoutMembership(layout, layout.RequiresFullSnapshot);
 			}
@@ -1207,25 +1391,16 @@ namespace Saesentsessis.Persistence
 
 			public ICleanableSaveLayout Cleanup => _cleanup;
 
+			public ISynchronousSaveLayout Synchronous => _synchronous;
+
 			public void ValidateSlot(string slot) => _layout.ValidateSlot(slot);
 
 			public async BoolTask SaveAsync(string slot, string keepPreviousAs, SaveEnvelope envelope, IReadOnlyList<IDataShard> shards,
 				NativeBitArray snapshot, int blobCount, CancellationToken cancellation)
 			{
 				var background = _serializer.SupportsBackgroundSerialization && PersistenceTask.HasThreadPool;
-
-				// Space the layout wants in front of the data, asked for before anything is
-				// serialized so the shards can be written into their final position. This is what
-				// removes the payload copy both layouts used to pay.
-				var header = _layout.HeaderReservation(envelope, blobCount);
-				var blobPrefix = _layout.BlobReservation;
-				var reserved = header + blobCount * blobPrefix;
-
-				var capacity = Math.Max(ArenaCapacity(slot, blobCount), reserved + 1);
-
-				// One arena per save. The range array is kept per slot and reused.
-				var arena = new NativeListBufferWriter(capacity, Allocator.Persistent);
-				var ranges = RentRanges(slot, blobCount);
+				NativeListBufferWriter arena = RentArena(slot, envelope, blobCount, out NativeArray<ShardBlobRange> ranges,
+					out int header, out int blobPrefix);
 
 				try
 				{
@@ -1246,7 +1421,14 @@ namespace Saesentsessis.Persistence
 						return false;
 					}
 
-					return await _versions.WriteKeepingPreviousAsync(slot, keepPreviousAs, envelope, arena.AsArray(), ranges, cancellation);
+					return await _versions.WriteKeepingPreviousAsync(new LayoutWrite
+					{
+						Slot = slot,
+						KeepPreviousAs = keepPreviousAs,
+						Envelope = envelope,
+						Payload = arena.AsArray(),
+						Ranges = ranges
+					}, cancellation);
 				}
 				finally
 				{
@@ -1259,6 +1441,52 @@ namespace Saesentsessis.Persistence
 					// `ranges` is owned by _rangeBuffers, not by this save.
 					arena.Dispose();
 				}
+			}
+
+			public bool SaveImmediately(string slot, string keepPreviousAs, in SaveEnvelope envelope,
+				IReadOnlyList<IDataShard> shards, NativeBitArray snapshot, int blobCount)
+			{
+				NativeListBufferWriter arena = RentArena(slot, envelope, blobCount, out NativeArray<ShardBlobRange> ranges,
+					out int header, out int blobPrefix);
+
+				try
+				{
+					// On this thread, never the pool: coming back from it would need a thread this save may not get.
+					Serialize(_serializer, shards, snapshot, arena, ranges, header, blobPrefix, CancellationToken.None);
+					_arenaSizeHints[slot] = arena.WrittenLength;
+
+					return _synchronous.Write(new LayoutWrite
+					{
+						Slot = slot,
+						KeepPreviousAs = keepPreviousAs,
+						Envelope = envelope,
+						Payload = arena.AsArray(),
+						Ranges = ranges
+					});
+				}
+				finally
+				{
+					// `ranges` is owned by _rangeBuffers, not by this save.
+					arena.Dispose();
+				}
+			}
+
+			/// <summary>
+			/// The save's arena, with the space the layout wants in front of the data (asked for before anything is
+			/// serialized, so the shards are written into their final position: what removes the payload copy), and the
+			/// slot's range array.
+			/// </summary>
+			private NativeListBufferWriter RentArena(string slot, in SaveEnvelope envelope, int blobCount,
+				out NativeArray<ShardBlobRange> ranges, out int header, out int blobPrefix)
+			{
+				header = _layout.HeaderReservation(envelope, blobCount);
+				blobPrefix = _layout.BlobReservation;
+				int reserved = header + blobCount * blobPrefix;
+				int capacity = Math.Max(ArenaCapacity(slot, blobCount), reserved + 1);
+
+				// One arena per save. The range array is kept per slot and reused.
+				ranges = RentRanges(slot, blobCount);
+				return new NativeListBufferWriter(capacity, Allocator.Persistent);
 			}
 
 			/// <summary>
@@ -1406,6 +1634,13 @@ namespace Saesentsessis.Persistence
 			public ISlotMetadataLayout Metadata => null;
 
 			public ICleanableSaveLayout Cleanup => null;
+
+			// No managed layout writes synchronously yet.
+			public ISynchronousSaveLayout Synchronous => null;
+
+			public bool SaveImmediately(string slot, string keepPreviousAs, in SaveEnvelope envelope,
+				IReadOnlyList<IDataShard> shards, NativeBitArray snapshot, int blobCount)
+				=> throw new NotSupportedException("[SaveManager] Managed layouts can't save synchronously.");
 
 			public void ValidateSlot(string slot) => SlotVersionNames.ThrowIfReservedSlot(slot);
 

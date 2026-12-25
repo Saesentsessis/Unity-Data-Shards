@@ -61,7 +61,9 @@ Constructor parameters, and the same settings on `PlayerPrefsStorageDescriptor`:
 | `Dispose()`                               | Calls `PlayerPrefs.Save()`.                                                                                |
 | `Options.FlushOnWrite`                    | Flag: flush after every write.                                                                             |
 
-Every call completes synchronously; the returned task is already finished.
+Every call completes synchronously; the returned task is already finished. The same operations are also available
+without a task (`ISynchronousStorage`: `TryRead`, `Write`, `WriteKeepingPrevious`, `Move`, `Delete`, `Populate`), for
+[immediate saves](SaveManager.md#saving-immediately). Keeping and moving copy the value: PlayerPrefs can't rename.
 
 ## Value size limits
 

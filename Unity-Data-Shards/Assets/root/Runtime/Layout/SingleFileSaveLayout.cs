@@ -49,7 +49,7 @@ namespace Saesentsessis.Persistence.Layout
 	/// </para>
 	/// </remarks>
 	public sealed class SingleFileSaveLayout : ISaveLayout, ISlotKeyMapper, IVersionedSaveLayout, ISlotMetadataLayout,
-		ICleanableSaveLayout
+		ICleanableSaveLayout, ISynchronousSaveLayout
 	{
 		// guid(16) + offset(4) + length(4)
 		private const int RangeSize = 24;
@@ -71,6 +71,9 @@ namespace Saesentsessis.Persistence.Layout
 
 		// Single-file packing rewrites the whole payload, so every shard is needed.
 		public bool RequiresFullSnapshot => true;
+
+		/// <inheritdoc />
+		public bool SupportsSynchronous => StorageKeyOperations.AsSynchronous(_storage) != null;
 
 		/// <inheritdoc />
 		/// <remarks>
@@ -187,23 +190,22 @@ namespace Saesentsessis.Persistence.Layout
 		#region Versions
 
 		/// <inheritdoc />
-		public async BoolTask WriteKeepingPreviousAsync(string slot, string keepPreviousAs, SaveEnvelope envelope,
-			NativeArray<byte> payload, NativeArray<ShardBlobRange> ranges, CancellationToken cancellation = default)
+		public async BoolTask WriteKeepingPreviousAsync(LayoutWrite write, CancellationToken cancellation = default)
 		{
-			SlotVersionNames.ThrowIfReservedSlot(slot);
-			SlotVersionNames.ThrowIfInvalid(keepPreviousAs, nameof(keepPreviousAs));
-			await _versions.ThrowIfBackupUnsupportedAsync(_storage, keepPreviousAs, cancellation);
-			PackHeader(envelope, payload, ranges);
+			SlotVersionNames.ThrowIfReservedSlot(write.Slot);
+			SlotVersionNames.ThrowIfInvalid(write.KeepPreviousAs, nameof(write));
+			await _versions.ThrowIfBackupUnsupportedAsync(_storage, write.KeepPreviousAs, cancellation);
+			PackHeader(write.Envelope, write.Payload, write.Ranges);
 
 			try
 			{
 				// Its metadata file follows in CommitMetadataAsync, which SaveManager calls next.
-				return await StorageKeyOperations.WriteKeepingPreviousAsync(_storage, slot, payload,
-					SlotVersionNames.BuildKey(slot, keepPreviousAs), cancellation);
+				return await StorageKeyOperations.WriteKeepingPreviousAsync(_storage, write.Slot, write.Payload,
+					SlotVersionNames.BuildKey(write.Slot, write.KeepPreviousAs), cancellation);
 			}
 			finally
 			{
-				_versions.Forget(slot);
+				_versions.Forget(write.Slot);
 			}
 		}
 
@@ -344,6 +346,50 @@ namespace Saesentsessis.Persistence.Layout
 		public SlotMetadataTask ReadMetadataAsync(string slot, string version, Allocator allocator, bool verify,
 			CancellationToken cancellation = default)
 			=> SlotMetadataFiles.ReadAsync(_storage, slot, version, allocator, verify, cancellation);
+
+		#region Synchronous
+
+		/// <inheritdoc />
+		/// <remarks>
+		/// One storage write, as <see cref="WriteAsync"/> and <see cref="WriteKeepingPreviousAsync"/>.
+		/// </remarks>
+		public bool Write(in LayoutWrite write)
+		{
+			SlotVersionNames.ThrowIfReservedSlot(write.Slot);
+			ISynchronousStorage storage = RequireSynchronous();
+
+			if (write.KeepPreviousAs == null)
+			{
+				PackHeader(write.Envelope, write.Payload, write.Ranges);
+				storage.Write(write.Slot, write.Payload);
+				return false;
+			}
+
+			SlotVersionNames.ThrowIfInvalid(write.KeepPreviousAs, nameof(write));
+			_versions.ThrowIfBackupUnsupported(storage, write.KeepPreviousAs);
+			PackHeader(write.Envelope, write.Payload, write.Ranges);
+
+			try
+			{
+				return storage.WriteKeepingPrevious(write.Slot, write.Payload,
+					SlotVersionNames.BuildKey(write.Slot, write.KeepPreviousAs));
+			}
+			finally
+			{
+				_versions.Forget(write.Slot);
+			}
+		}
+
+		/// <inheritdoc />
+		public void CommitMetadata(string slot, NativeArray<byte> metadata, string keptAs)
+			=> _metadata.Commit(RequireSynchronous(), slot, metadata, keptAs);
+
+		// Never [Conditional]: a synchronous write over a storage without one is caller input.
+		private ISynchronousStorage RequireSynchronous()
+			=> StorageKeyOperations.AsSynchronous(_storage) ?? throw new NotSupportedException(
+				$"[SingleFileSaveLayout] {_storage.GetType().Name} has no synchronous operations here.");
+
+		#endregion
 
 		/// <inheritdoc />
 		/// <remarks>

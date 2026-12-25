@@ -37,7 +37,7 @@ namespace Saesentsessis.Persistence.Storage
 	/// does. Base64 costs another third on top, so a 2 KB stored value carries ~1.5 KB of save
 	/// data. See the platform budgets below for what each platform actually enforces.
 	/// </remarks>
-	public sealed class PlayerPrefsStorage : IStorage, IListableStorage, ISlotKeyMapper
+	public sealed class PlayerPrefsStorage : IStorage, IListableStorage, ISlotKeyMapper, ISynchronousStorage
 	{
 		internal const Options DefaultOptions = Options.FlushOnWrite;
 
@@ -101,17 +101,37 @@ namespace Saesentsessis.Persistence.Storage
 			_options = options;
 		}
 
+		/// <inheritdoc />
+		/// <remarks>
+		/// Everywhere but WebGL, where PlayerPrefs reach the browser's storage only through an asynchronous sync, so a
+		/// value written before returning isn't stored yet. The members below still work there (the asynchronous ones
+		/// use them); only immediate saves are refused.
+		/// </remarks>
+		public bool SupportsSynchronous
+#if UNITY_WEBGL && !UNITY_EDITOR
+			=> false;
+#else
+			=> true;
+#endif
+
 		public StorageReadTask TryReadAsync(string key, Allocator allocator, CancellationToken cancellation = default)
+			=> PersistenceTask.FromResult(TryRead(key, allocator));
+
+		/// <inheritdoc />
+		/// <remarks>
+		/// PlayerPrefs is synchronous underneath: <see cref="TryReadAsync"/> does the same. Main thread only.
+		/// </remarks>
+		public StorageReadResult TryRead(string key, Allocator allocator)
 		{
 			var resolvedKey = ResolveKey(key);
 
 			if (PlayerPrefs.HasKey(resolvedKey) == false)
-				return PersistenceTask.FromResult(StorageReadResult.NotFound);
+				return StorageReadResult.NotFound;
 			
-			var base64 = PlayerPrefs.GetString(ResolveKey(key));
+			string base64 = PlayerPrefs.GetString(resolvedKey);
 
 			if (string.IsNullOrEmpty(base64))
-				return PersistenceTask.FromResult(StorageReadResult.NotFound);
+				return StorageReadResult.NotFound;
 
 			unsafe
 			{
@@ -125,7 +145,7 @@ namespace Saesentsessis.Persistence.Storage
 				var result = new NativeArray<byte>(decodedLength, allocator, NativeArrayOptions.UninitializedMemory);
 
 				if (Convert.TryFromBase64String(base64, new Span<byte>((byte*)result.GetUnsafePtr(), decodedLength), out _))
-					return PersistenceTask.FromResult(new StorageReadResult(result));
+					return new StorageReadResult(result);
 				
 				result.Dispose();
 				throw new InvalidOperationException($"[PlayerPrefsStorage] Corrupted base64 payload for key '{key}'.");
@@ -133,6 +153,14 @@ namespace Saesentsessis.Persistence.Storage
 		}
 
 		public TaskType WriteAsync(string key, NativeArray<byte> data, CancellationToken cancellation = default)
+		{
+			Write(key, data);
+			return PersistenceTask.CompletedTask;
+		}
+
+		/// <inheritdoc />
+		/// <remarks>What <see cref="WriteAsync"/> does. Main thread only.</remarks>
+		public void Write(string key, NativeArray<byte> data)
 		{
 			string base64;
 
@@ -156,8 +184,22 @@ namespace Saesentsessis.Persistence.Storage
 
 			if ((_options & Options.FlushOnWrite) != 0)
 				PlayerPrefs.Save();
+		}
 
-			return PersistenceTask.CompletedTask;
+		/// <inheritdoc />
+		/// <remarks>A copy of the previous value, then the write: PlayerPrefs can't rename.</remarks>
+		public bool WriteKeepingPrevious(string key, NativeArray<byte> data, string previousKey)
+		{
+			StorageKeyOperations.ThrowIfInvalid(this, key, previousKey);
+			return StorageKeyOperations.WriteAfterCopy(this, key, data, previousKey);
+		}
+
+		/// <inheritdoc />
+		/// <remarks>A copy, then a delete of the source.</remarks>
+		public bool Move(string source, string destination)
+		{
+			StorageKeyOperations.ThrowIfInvalid(this, source, destination);
+			return StorageKeyOperations.MoveByCopy(this, source, destination);
 		}
 
 		/// <summary>
@@ -216,9 +258,12 @@ namespace Saesentsessis.Persistence.Storage
 
 		public TaskType DeleteAsync(string key, CancellationToken cancellation = default)
 		{
-			PlayerPrefs.DeleteKey(ResolveKey(key));
+			Delete(key);
 			return PersistenceTask.CompletedTask;
 		}
+
+		/// <inheritdoc />
+		public void Delete(string key) => PlayerPrefs.DeleteKey(ResolveKey(key));
 		
 		/// <inheritdoc />
 		/// <remarks>
@@ -244,6 +289,14 @@ namespace Saesentsessis.Persistence.Storage
 		/// </remarks>
 		public IntTask PopulateAsync(IList<StorageKeyInfo> destination, CancellationToken cancellation = default)
 		{
+			cancellation.ThrowIfCancellationRequested();
+			return PersistenceTask.FromResult(Populate(destination));
+		}
+
+		/// <inheritdoc />
+		/// <remarks>What <see cref="PopulateAsync"/> does; see its remarks.</remarks>
+		public int Populate(IList<StorageKeyInfo> destination)
+		{
 			if (destination == null)
 				throw new ArgumentNullException(nameof(destination));
 
@@ -268,15 +321,11 @@ namespace Saesentsessis.Persistence.Storage
 			// same reader from overwriting it mid-loop.
 			var keys = reader.EnumerateKeys(_postfix);
 
+			// Size and timestamp are both unavailable without reading the value; see PopulateAsync's remarks.
 			for (var i = 0; i < keys.Length; i++)
-			{
-				cancellation.ThrowIfCancellationRequested();
-
-				// Size and timestamp are both unavailable without reading the value; see the remarks.
 				destination.Add(new StorageKeyInfo(keys[i], 0, 0));
-			}
 
-			return PersistenceTask.FromResult(keys.Length);
+			return keys.Length;
 		}
 
 		/// <inheritdoc />

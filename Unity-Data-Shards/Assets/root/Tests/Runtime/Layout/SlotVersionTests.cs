@@ -807,40 +807,60 @@ namespace Saesentsessis.Persistence.Tests
 
 			public string Describe() => string.Join("\n", _log.Select((l, i) => $"  {i}: {l}"));
 
-			public bool FileExists(string path) { Step("FileExists " + Role(path)); return SystemFileOperations.Instance.FileExists(path); }
+			public bool FileExists(string path)
+			{
+				Step("FileExists " + Role(path));
+				return PlatformFileOperations.Instance.FileExists(path);
+			}
 
-			public bool DirectoryExists(string path) { Step("DirectoryExists"); return SystemFileOperations.Instance.DirectoryExists(path); }
+			public bool DirectoryExists(string path)
+			{
+				Step("DirectoryExists");
+				return PlatformFileOperations.Instance.DirectoryExists(path);
+			}
 
-			public long FileLength(string path) { Step("FileLength " + Role(path)); return SystemFileOperations.Instance.FileLength(path); }
+			public long FileLength(string path)
+			{
+				Step("FileLength " + Role(path));
+				return PlatformFileOperations.Instance.FileLength(path);
+			}
 
-			public void CreateDirectory(string path) { Step("CreateDirectory"); SystemFileOperations.Instance.CreateDirectory(path); }
+			public void CreateDirectory(string path)
+			{
+				Step("CreateDirectory");
+				PlatformFileOperations.Instance.CreateDirectory(path);
+			}
 
 			public void WriteAndFlush(string path, ReadOnlySpan<byte> data)
 			{
 				if (Torn && _log.Count == FailAt)
 				{
 					_log.Add("WriteAndFlush " + Role(path) + " (torn)");
-					SystemFileOperations.Instance.WriteAndFlush(path, data.Slice(0, data.Length / 2));
+					PlatformFileOperations.Instance.WriteAndFlush(path, data.Slice(0, data.Length / 2));
 					throw new IOException("Injected torn write.");
 				}
 
 				Step("WriteAndFlush " + Role(path));
-				SystemFileOperations.Instance.WriteAndFlush(path, data);
+				PlatformFileOperations.Instance.WriteAndFlush(path, data);
 			}
 
 			public void CopyAndFlush(string source, string destination)
 			{
 				Step($"CopyAndFlush {Role(source)} -> {Role(destination)}");
-				SystemFileOperations.Instance.CopyAndFlush(source, destination);
+				PlatformFileOperations.Instance.CopyAndFlush(source, destination);
 			}
 
 			public void Move(string source, string destination)
 			{
 				Step($"Move {Role(source)} -> {Role(destination)}");
-				SystemFileOperations.Instance.Move(source, destination);
+				PlatformFileOperations.Instance.Move(source, destination);
 			}
 
-			public void Delete(string path) { Step("Delete " + Role(path)); SystemFileOperations.Instance.Delete(path); }
+			public void Delete(string path)
+			{
+				Step("Delete " + Role(path));
+				PlatformFileOperations.Instance.Delete(path);
+			}
 
 			private void Step(string operation)
 			{

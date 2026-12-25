@@ -225,32 +225,34 @@ namespace Saesentsessis.Persistence.Layout
 		/// except the type names' bytes and the records' type indices. <paramref name="bytesConsumed"/> is the
 		/// end of the block. Read each record with <see cref="RecordAt"/>.
 		/// </summary>
-		internal static ReadOnlySpan<byte> ReadRecordBlock(ReadOnlySpan<byte> data, out int recordCount, out bool isV4,
-			out int bytesConsumed)
+		internal static ReadOnlySpan<byte> ReadRecordBlock(ReadOnlySpan<byte> data, out int recordCount,
+			out bool isV4, out int bytesConsumed)
 		{
-			var offset = ReadValidatedHeader(data, out var header, out var recordSize);
+			int offset = ReadValidatedHeader(data, out SaveEnvelopeHeader header, out int recordSize);
 
-			for (var i = 0; i < header.TypeCount; i++)
+			for (int i = 0; i < header.TypeCount; i++)
 			{
 				SkipString(data, ref offset);
 				SkipString(data, ref offset);
 				ReadInt(data, ref offset);
 			}
 
-			var block = RecordBlock(data, offset, header.RecordCount, recordSize);
+			ReadOnlySpan<byte> block = RecordBlock(data, offset, header.RecordCount, recordSize);
 			recordCount = header.RecordCount;
 			isV4 = recordSize == V4RecordSize;
 			bytesConsumed = offset + block.Length;
 			return block;
 		}
 
-		/// <summary>Record <paramref name="index"/> of a block from <see cref="ReadRecordBlock"/> (v4 records read generation 0).</summary>
+		/// <summary>
+		/// Record <paramref name="index"/> of a block from <see cref="ReadRecordBlock"/> (v4 records read generation 0).
+		/// </summary>
 		internal static ShardRecord RecordAt(ReadOnlySpan<byte> block, int index, bool isV4)
 		{
 			if (isV4 == false)
 				return MemoryMarshal.Read<ShardRecord>(block.Slice(index * UnsafeUtility.SizeOf<ShardRecord>()));
 
-			var record = block.Slice(index * V4RecordSize, V4RecordSize);
+			ReadOnlySpan<byte> record = block.Slice(index * V4RecordSize, V4RecordSize);
 
 			return new ShardRecord
 			{
@@ -262,7 +264,7 @@ namespace Saesentsessis.Persistence.Layout
 
 		private static ReadOnlySpan<byte> RecordBlock(ReadOnlySpan<byte> data, int offset, int recordCount, int recordSize)
 		{
-			var recordsByteSize = recordCount * recordSize;
+			int recordsByteSize = recordCount * recordSize;
 
 			// Re-checked against the true offset: the type table before it took a variable amount.
 			if (data.Length - offset < recordsByteSize)

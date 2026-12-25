@@ -84,6 +84,10 @@ namespace Saesentsessis.Persistence.Threading
 		/// <summary>How many gates there are. A power of two.</summary>
 		internal const int StripeCount = 64;
 
+		// FNV-1a, 32-bit.
+		private const uint FnvOffsetBasis = 2166136261u;
+		private const uint FnvPrime = 16777619u;
+
 #if ENABLE_PERSISTENCE_SAFE_CONCURRENCY || UNITY_EDITOR
 		// Replaced whole by Reset, read once per Get, so a caller sees one consistent set.
 		private static SemaphoreSlim[] _stripes = CreateStripes();
@@ -119,7 +123,7 @@ namespace Saesentsessis.Persistence.Threading
 		public static StorageGatePair EnterPair(string first, string second)
 		{
 #if ENABLE_PERSISTENCE_SAFE_CONCURRENCY || UNITY_EDITOR
-			OrderPair(first, second, out var a, out var b);
+			OrderPair(first, second, out StorageGateHold a, out StorageGateHold b);
 			a.Enter();
 
 			try
@@ -138,11 +142,38 @@ namespace Saesentsessis.Persistence.Threading
 #endif
 		}
 
+		/// <summary>
+		/// <see cref="EnterPair"/>, waiting at most <paramref name="milliseconds"/> for each gate (see
+		/// <see cref="StorageGateHold.TryEnter(int)"/>). False, with nothing held, when either stayed busy.
+		/// </summary>
+		public static bool TryEnterPair(string first, string second, int milliseconds, out StorageGatePair pair)
+		{
+#if ENABLE_PERSISTENCE_SAFE_CONCURRENCY || UNITY_EDITOR
+			OrderPair(first, second, out StorageGateHold a, out StorageGateHold b);
+			pair = default;
+
+			if (a.TryEnter(milliseconds) == false)
+				return false;
+
+			if (b.TryEnter(milliseconds) == false)
+			{
+				a.Exit();
+				return false;
+			}
+
+			pair = new StorageGatePair(a, b);
+			return true;
+#else
+			pair = default;
+			return true;
+#endif
+		}
+
 		/// <summary><see cref="EnterPair"/> without blocking a thread, for single-threaded WebGL.</summary>
 		public static async PairTask EnterPairAsync(string first, string second, CancellationToken cancellation = default)
 		{
 #if ENABLE_PERSISTENCE_SAFE_CONCURRENCY || UNITY_EDITOR
-			OrderPair(first, second, out var a, out var b);
+			OrderPair(first, second, out StorageGateHold a, out StorageGateHold b);
 			await a.EnterAsync(cancellation);
 
 			try
@@ -171,12 +202,12 @@ namespace Saesentsessis.Persistence.Threading
 		/// </summary>
 		internal static int StripeOf(ReadOnlySpan<char> resource)
 		{
-			var hash = 2166136261u;
+			uint hash = FnvOffsetBasis;
 
-			foreach (var c in resource)
+			foreach (char c in resource)
 			{
 				hash ^= char.ToUpperInvariant(c);
-				hash *= 16777619u;
+				hash *= FnvPrime;
 			}
 
 			// The low bits of FNV-1a mix poorly on their own; fold the high half in.

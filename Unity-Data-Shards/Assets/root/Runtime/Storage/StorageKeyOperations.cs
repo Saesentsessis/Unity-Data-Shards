@@ -75,6 +75,12 @@ namespace Saesentsessis.Persistence.Storage
 				: WriteAfterCopyAsync(storage, key, data, previousKey, cancellation);
 		}
 
+		/// <summary>
+		/// <paramref name="storage"/>'s synchronous members, when it has them and they work here; null otherwise.
+		/// </summary>
+		public static ISynchronousStorage AsSynchronous(IStorage storage)
+			=> storage is ISynchronousStorage synchronous && synchronous.SupportsSynchronous ? synchronous : null;
+
 		/// <summary>The fallback move, also for decorators that pass moves to a storage that can't make them.</summary>
 		internal static async BoolTask MoveByCopyAsync(IStorage storage, string source, string destination, CancellationToken cancellation)
 		{
@@ -111,6 +117,46 @@ namespace Saesentsessis.Persistence.Storage
 			var kept = await CopyByReadAsync(storage, key, previousKey, cancellation);
 			await storage.WriteAsync(key, data, cancellation);
 			return kept;
+		}
+
+		/// <summary>The synchronous fallback move: <see cref="MoveByCopyAsync"/> on the calling thread.</summary>
+		internal static bool MoveByCopy(ISynchronousStorage storage, string source, string destination)
+		{
+			if (CopyByRead(storage, source, destination) == false)
+				return false;
+
+			storage.Delete(source);
+			return true;
+		}
+
+		/// <summary>
+		/// The synchronous fallback keeping write: <see cref="WriteAfterCopyAsync"/> on the calling thread.
+		/// </summary>
+		internal static bool WriteAfterCopy(ISynchronousStorage storage, string key, NativeArray<byte> data,
+			string previousKey)
+		{
+			// Copy first, as the asynchronous fallback does.
+			bool kept = CopyByRead(storage, key, previousKey);
+			storage.Write(key, data);
+			return kept;
+		}
+
+		private static bool CopyByRead(ISynchronousStorage storage, string source, string destination)
+		{
+			StorageReadResult read = storage.TryRead(source, Allocator.Persistent);
+
+			if (read.Found == false)
+				return false;
+
+			try
+			{
+				storage.Write(destination, read.Data);
+				return true;
+			}
+			finally
+			{
+				read.Dispose();
+			}
 		}
 
 		// Never [Conditional]: caller input.

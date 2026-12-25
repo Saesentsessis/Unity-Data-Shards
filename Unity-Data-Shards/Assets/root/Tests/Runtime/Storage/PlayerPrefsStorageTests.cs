@@ -313,5 +313,34 @@ namespace Saesentsessis.Persistence.Tests
 			await manager.DeleteAsync(slot);
 			Assert.IsFalse(PlayerPrefs.HasKey(slot + _postfix));
 		});
+
+		[Test]
+		public void SynchronousMembers_RoundTrip_KeepAndMove()
+		{
+			using var storage = new PlayerPrefsStorage(_postfix, NoFlush);
+			var a = Track("a");
+			var previous = Track("a/old");
+			var moved = Track("b");
+
+			using (var first = Bytes(16))
+				Assert.IsFalse(storage.WriteKeepingPrevious(a, first, previous), "nothing to keep yet");
+
+			using (var second = Bytes(24))
+				Assert.IsTrue(storage.WriteKeepingPrevious(a, second, previous));
+
+			using (var read = storage.TryRead(a, Allocator.Persistent))
+				Assert.AreEqual(24, read.Data.Length);
+
+			using (var kept = storage.TryRead(previous, Allocator.Persistent))
+				Assert.AreEqual(16, kept.Data.Length, "the previous value, copied");
+
+			Assert.IsTrue(storage.Move(previous, moved));
+			Assert.IsFalse(storage.Move(previous, moved), "nothing left to move");
+			Assert.IsFalse(storage.TryRead(previous, Allocator.Persistent).Found);
+
+			storage.Delete(moved);
+			Assert.IsFalse(storage.TryRead(moved, Allocator.Persistent).Found);
+			Assert.IsTrue(storage.SupportsSynchronous);
+		}
 	}
 }

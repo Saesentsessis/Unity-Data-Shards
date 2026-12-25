@@ -11,6 +11,7 @@ using Saesentsessis.Persistence.Utils;
 using Unity.Collections;
 using Unity.Collections.LowLevel.Unsafe;
 using Unity.IO.LowLevel.Unsafe;
+using Unity.Jobs;
 using UnityEngine;
 #if PERSISTENCE_HAS_UNITASK
 using TaskType = Cysharp.Threading.Tasks.UniTask;
@@ -33,11 +34,22 @@ namespace Saesentsessis.Persistence.Storage
 	/// <see cref="AsyncReadManager"/> straight into the target unmanaged buffer, so no
 	/// thread-pool thread is blocked on I/O and no managed intermediate exists.
 	/// </summary>
-	public sealed class FileStorage : IStorage, IListableStorage, IMovableStorage, ICleanableStorage
+	/// <remarks>
+	/// File calls go through <see cref="PlatformFileOperations"/>: the OS's own calls on Windows, macOS, Linux,
+	/// Android, iOS and WebGL, which allocate nothing and write straight from the caller's memory; <c>System.IO</c>
+	/// on consoles and UWP, which allocates about 0.9 KB per call and 3.6 KB per opened file on Unity's runtimes
+	/// (10 KB per write here before) and copies span data through a pooled buffer in 80 KB slices.
+	/// </remarks>
+	public sealed class FileStorage : IStorage, IListableStorage, IMovableStorage, ICleanableStorage,
+		ISynchronousStorage
 	{
 		private const string BackupSuffix = ".bak";
 		private const string TempSuffix = ".tmp";
 		private const string DefaultExtension = "save";
+
+		// How long a synchronous operation waits for a file's lock before reporting it busy: a holder working on a
+		// pool thread is done well within it, one waiting for the calling thread never would be.
+		private const int BusyTimeoutMilliseconds = 100;
 
 		private readonly string _rootDirectory;
 		private readonly string _fileExtension;
@@ -68,7 +80,10 @@ namespace Saesentsessis.Persistence.Storage
 		// path: a second FileStorage over the same directory names the same files, and a field on
 		// this instance could never coordinate with it. See StorageGate for when it compiles in.
 
-		/// <param name="rootDirectory">The folder saves live in; empty means <c>Application.persistentDataPath</c>.</param>
+		/// <summary>A storage of files under <paramref name="rootDirectory"/>, one per key.</summary>
+		/// <param name="rootDirectory">
+		/// The folder saves live in; empty means <c>Application.persistentDataPath</c>.
+		/// </param>
 		/// <param name="fileExtension">Appended to every key; null means <c>save</c>.</param>
 		/// <param name="deleteLeftoversWhenListing">
 		/// Every listing (<see cref="PopulateAsync"/>, also the ones layouts take for their own clean-up) deletes
@@ -78,13 +93,15 @@ namespace Saesentsessis.Persistence.Storage
 		/// <paramref name="deleteLeftoversWhenListing"/> without <c>ENABLE_PERSISTENCE_SAFE_CONCURRENCY</c>: only
 		/// the per-file locks it defines tell a leftover from a file a save is writing at that moment.
 		/// </exception>
-		public FileStorage(string rootDirectory = null, string fileExtension = null, bool deleteLeftoversWhenListing = false)
-			: this(rootDirectory, fileExtension, SystemFileOperations.Instance, deleteLeftoversWhenListing)
+		public FileStorage(string rootDirectory = null, string fileExtension = null,
+			bool deleteLeftoversWhenListing = false)
+			: this(rootDirectory, fileExtension, PlatformFileOperations.Instance, deleteLeftoversWhenListing)
 		{
 		}
 
 		/// <summary>Tests pass their own <paramref name="files"/> to fail each step of a write or a delete.</summary>
-		internal FileStorage(string rootDirectory, string fileExtension, IFileOperations files, bool deleteLeftoversWhenListing = false)
+		internal FileStorage(string rootDirectory, string fileExtension, IFileOperations files,
+			bool deleteLeftoversWhenListing = false)
 		{
 			// Checked on the define, not on whether the gates exist: the Editor always has them, and a flag
 			// that worked there would only fail in the player.
@@ -110,7 +127,7 @@ namespace Saesentsessis.Persistence.Storage
 			// normally absolute (persistentDataPath is). GetFullPath also applies the platform's own
 			// canonicalisation — separator flavour, "..", Windows' trailing-dot stripping — so the
 			// confinement test in BuildPath compares two strings the OS already agrees on.
-			var root = Path.GetFullPath(string.IsNullOrEmpty(rootDirectory)
+			string root = Path.GetFullPath(string.IsNullOrEmpty(rootDirectory)
 				? Application.persistentDataPath
 				: rootDirectory);
 
@@ -120,6 +137,17 @@ namespace Saesentsessis.Persistence.Storage
 				? root
 				: root + Path.DirectorySeparatorChar;
 		}
+
+		/// <inheritdoc />
+		/// <remarks>
+		/// Everywhere but WebGL, where a file is stored only once an asynchronous IndexedDB sync completes.
+		/// </remarks>
+		public bool SupportsSynchronous
+#if UNITY_WEBGL && !UNITY_EDITOR
+			=> false;
+#else
+			=> true;
+#endif
 
 		/// <summary>
 		/// Normalises the file extension, rejecting the values that would make a key's path depend
@@ -139,7 +167,7 @@ namespace Saesentsessis.Persistence.Storage
 			if (fileExtension == null)
 				return DefaultExtension;
 
-			var trimmed = fileExtension.TrimStart('.');
+			string trimmed = fileExtension.TrimStart('.');
 
 			if (string.IsNullOrWhiteSpace(trimmed))
 				throw new InvalidPathException(
@@ -161,7 +189,7 @@ namespace Saesentsessis.Persistence.Storage
 			// also the temporary file of a write to "a": one slot's save would overwrite another's, and a
 			// crash would restore one slot's data into the other. Letter case is ignored because the
 			// file systems that would collide them ignore it too.
-			var dotted = "." + trimmed;
+			string dotted = "." + trimmed;
 
 			if (dotted.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase)
 				|| dotted.EndsWith(BackupSuffix, StringComparison.OrdinalIgnoreCase))
@@ -179,20 +207,20 @@ namespace Saesentsessis.Persistence.Storage
 			// first, every previously saved slot reads as "not found".
 			await Storage.WebGL.WebGLFileSystem.EnsureMountedAsync(_rootDirectory);
 #endif
-			var paths = ResolvePaths(key);
-			var path = paths.Live;
+			FilePaths paths = ResolvePaths(key);
+			string path = paths.Live;
 
 			// Held across the whole read, not just the .bak restore. The write dance renames the
 			// live file, so a content read overlapping it can have the file move out from under the
 			// handle. Acquired here rather than inside PrepareRead because SemaphoreSlim is NOT
 			// reentrant — taking it at both levels would deadlock against itself.
-			var gate = StorageGate.Get(path);
+			StorageGateHold gate = StorageGate.Get(path);
 			await gate.EnterAsync(cancellation);
 
 			try
 			{
 				// .bak restore + stat touch the filesystem — keep them off the caller thread.
-				var length = await PersistenceTask.RunOnThreadPool(static state => PrepareRead(state.files, state.paths),
+				long length = await PersistenceTask.RunOnThreadPool(static state => PrepareRead(state.files, state.paths),
 					(files: _files, paths), cancellation);
 
 				if (length <= 0)
@@ -209,11 +237,11 @@ namespace Saesentsessis.Persistence.Storage
 				// AsyncReadManager.Read keeps the file open in a cache keyed by path, and once a write
 				// replaced the file, the next read went to the old one: a longer save failed as
 				// Truncated, a shorter one came back as the old save's first bytes.
-				var file = AsyncReadManager.OpenFileAsync(path);
+				FileHandle file = AsyncReadManager.OpenFileAsync(path);
 
 				try
 				{
-					var handle = IssueRead(file, result, command, length);
+					ReadHandle handle = IssueRead(file, result, command, length);
 
 					try
 					{
@@ -251,7 +279,7 @@ namespace Saesentsessis.Persistence.Storage
 			// it is one page reload away from being gone.
 			return WriteWebGLAsync(key, data, cancellation);
 #else
-			var paths = ResolvePaths(key);
+			FilePaths paths = ResolvePaths(key);
 
 			// Zero-copy by contract: the caller guarantees `data` stays valid until this
 			// task completes (see IStorage.WriteAsync remarks), so only the pointer and
@@ -264,7 +292,7 @@ namespace Saesentsessis.Persistence.Storage
 
 				// Blocking rather than async: the whole dance is synchronous and already off the
 				// caller thread, so there is nothing to yield to.
-				var gate = StorageGate.Get(p.Live);
+				StorageGateHold gate = StorageGate.Get(p.Live);
 				gate.Enter();
 
 				try
@@ -286,12 +314,12 @@ namespace Saesentsessis.Persistence.Storage
 
 			cancellation.ThrowIfCancellationRequested();
 
-			var paths = ResolvePaths(key);
+			FilePaths paths = ResolvePaths(key);
 
 			// Single-threaded platform: the write is a memcpy into MEMFS rather than a disk seek. Entered
 			// without blocking: a read of another file on the same gate stripe may hold it across an await,
 			// and a blocking wait on the only thread would never let it finish.
-			var gate = StorageGate.Get(paths.Live);
+			StorageGateHold gate = StorageGate.Get(paths.Live);
 			await gate.EnterAsync(cancellation);
 
 			try
@@ -318,7 +346,7 @@ namespace Saesentsessis.Persistence.Storage
 			// saved in an earlier visit reads as absent until something else mounts the root.
 			return ExistsWebGLAsync(key, cancellation);
 #else
-			var paths = ResolvePaths(key);
+			FilePaths paths = ResolvePaths(key);
 
 			return PersistenceTask.RunOnThreadPool(
 				static state => state.files.FileExists(state.paths.Live) || state.files.FileExists(state.paths.Bak),
@@ -335,7 +363,7 @@ namespace Saesentsessis.Persistence.Storage
 
 			cancellation.ThrowIfCancellationRequested();
 
-			var paths = ResolvePaths(key);
+			FilePaths paths = ResolvePaths(key);
 			return _files.FileExists(paths.Live) || _files.FileExists(paths.Bak);
 		}
 #endif
@@ -347,7 +375,7 @@ namespace Saesentsessis.Persistence.Storage
 			// delete that fails: the player sees a slot they removed reappear.
 			return DeleteWebGLAsync(key, cancellation);
 #else
-			var paths = ResolvePaths(key);
+			FilePaths paths = ResolvePaths(key);
 			_pathCache.Remove(key);
 
 			// Takes the same lock as the write: deleting a slot while its tmp/bak dance is mid-flight
@@ -356,19 +384,12 @@ namespace Saesentsessis.Persistence.Storage
 			return PersistenceTask.RunOnThreadPool(static state =>
 				{
 					var (files, p) = state;
-					var gate = StorageGate.Get(p.Live);
+					StorageGateHold gate = StorageGate.Get(p.Live);
 					gate.Enter();
 
 					try
 					{
-						files.Delete(p.Live);
-						files.Delete(p.Bak);
-						files.Delete(p.Tmp);
-					}
-					catch (DirectoryNotFoundException)
-					{
-						// File.Delete ignores a missing file but, on Mono, throws for a missing folder. No
-						// folder means nothing to delete, which IStorage defines as a no-op.
+						DeleteFiles(files, p);
 					}
 					finally
 					{
@@ -388,22 +409,16 @@ namespace Saesentsessis.Persistence.Storage
 
 			cancellation.ThrowIfCancellationRequested();
 
-			var paths = ResolvePaths(key);
+			FilePaths paths = ResolvePaths(key);
 			_pathCache.Remove(key);
 
 			// Without blocking, as in WriteWebGLAsync.
-			var gate = StorageGate.Get(paths.Live);
+			StorageGateHold gate = StorageGate.Get(paths.Live);
 			await gate.EnterAsync(cancellation);
 
 			try
 			{
-				_files.Delete(paths.Live);
-				_files.Delete(paths.Bak);
-				_files.Delete(paths.Tmp);
-			}
-			catch (DirectoryNotFoundException)
-			{
-				// No folder, nothing to delete (see DeleteAsync).
+				DeleteFiles(_files, paths);
 			}
 			finally
 			{
@@ -413,6 +428,179 @@ namespace Saesentsessis.Persistence.Storage
 			await Storage.WebGL.WebGLFileSystem.FlushAsync();
 		}
 #endif
+
+		/// <summary>A key's file and its <c>.bak</c> and <c>.tmp</c>. Call with the key's gate held.</summary>
+		private static void DeleteFiles(IFileOperations files, in FilePaths paths)
+		{
+			try
+			{
+				files.Delete(paths.Live);
+				files.Delete(paths.Bak);
+				files.Delete(paths.Tmp);
+			}
+			catch (DirectoryNotFoundException)
+			{
+				// File.Delete ignores a missing file but, on Mono, throws for a missing folder. No folder means
+				// nothing to delete, which IStorage defines as a no-op.
+			}
+		}
+
+		#region Synchronous
+
+		/// <inheritdoc />
+		/// <remarks>
+		/// Restores a <c>.bak</c> first, as <see cref="TryReadAsync"/> does, and reads with a plain file handle.
+		/// </remarks>
+		public StorageReadResult TryRead(string key, Allocator allocator)
+		{
+			ThrowIfSynchronousUnsupported();
+			FilePaths paths = ResolvePaths(key);
+			StorageGateHold gate = EnterOrThrowBusy(paths.Live);
+
+			try
+			{
+				long length = PrepareRead(_files, paths);
+
+				if (length <= 0)
+					return StorageReadResult.NotFound;
+
+				if (length > int.MaxValue)
+					throw new IOException($"[FileStorage] Save file too large ({length} bytes): '{paths.Live}'.");
+
+				var result = new NativeArray<byte>((int)length, allocator, NativeArrayOptions.UninitializedMemory);
+
+				try
+				{
+					ReadInto(_files, paths.Live, result);
+				}
+				catch
+				{
+					result.Dispose();
+					throw;
+				}
+
+				return new StorageReadResult(result);
+			}
+			finally
+			{
+				gate.Exit();
+			}
+		}
+
+		/// <inheritdoc />
+		/// <remarks>The crash-safe write of <see cref="WriteAsync"/>, on the calling thread.</remarks>
+		public unsafe void Write(string key, NativeArray<byte> data)
+		{
+			ThrowIfSynchronousUnsupported();
+			FilePaths paths = ResolvePaths(key);
+			StorageGateHold gate = EnterOrThrowBusy(paths.Live);
+
+			try
+			{
+				WriteSync(_files, paths, (IntPtr)data.GetUnsafeReadOnlyPtr(), data.Length);
+			}
+			finally
+			{
+				gate.Exit();
+			}
+		}
+
+		/// <inheritdoc />
+		/// <remarks>The steps of <see cref="WriteKeepingPreviousAsync"/>, on the calling thread.</remarks>
+		public unsafe bool WriteKeepingPrevious(string key, NativeArray<byte> data, string previousKey)
+			=> RunOnPair(key, previousKey, new PendingWrite((IntPtr)data.GetUnsafeReadOnlyPtr(), data.Length),
+				static (files, paths, previous, write) => WriteKeepingSync(files, paths, write.Pointer, write.Length, previous));
+
+		/// <inheritdoc />
+		public bool Move(string source, string destination)
+		{
+			bool moved = RunOnPair(source, destination, default,
+				static (files, from, to, _) => MoveSync(files, from, to));
+
+			_pathCache.Remove(source);
+			return moved;
+		}
+
+		/// <inheritdoc />
+		public void Delete(string key)
+		{
+			ThrowIfSynchronousUnsupported();
+			FilePaths paths = ResolvePaths(key);
+			_pathCache.Remove(key);
+			StorageGateHold gate = EnterOrThrowBusy(paths.Live);
+
+			try
+			{
+				DeleteFiles(_files, paths);
+			}
+			finally
+			{
+				gate.Exit();
+			}
+		}
+
+		/// <inheritdoc />
+		/// <remarks>The walk of <see cref="PopulateAsync"/>, on the calling thread.</remarks>
+		public int Populate(IList<StorageKeyInfo> destination)
+		{
+			if (destination == null)
+				throw new ArgumentNullException(nameof(destination));
+
+			ThrowIfSynchronousUnsupported();
+			return Enumerate(new ListingOptions(this, _deleteLeftoversWhenListing), destination, out _);
+		}
+
+		private bool RunOnPair(string firstKey, string secondKey, PendingWrite write,
+			Func<IFileOperations, FilePaths, FilePaths, PendingWrite, bool> operation)
+		{
+			ThrowIfSynchronousUnsupported();
+			FilePaths first = ResolvePaths(firstKey);
+			FilePaths second = ResolvePaths(secondKey);
+			ThrowIfSameFile(first, second, firstKey, secondKey);
+
+			if (StorageGate.TryEnterPair(first.Live, second.Live, BusyTimeoutMilliseconds,
+					out StorageGatePair gates) == false)
+				throw CreateBusyException(first.Live);
+
+			try
+			{
+				return operation(_files, first, second, write);
+			}
+			finally
+			{
+				gates.Exit();
+			}
+		}
+
+		// The span over the native buffer: the pointer stays inside this one unsafe method.
+		private static unsafe void ReadInto(IFileOperations files, string path, NativeArray<byte> target)
+			=> files.ReadExactly(path, new Span<byte>(target.GetUnsafePtr(), target.Length));
+
+		private static StorageGateHold EnterOrThrowBusy(string path)
+		{
+			StorageGateHold gate = StorageGate.Get(path);
+
+			if (gate.TryEnter(BusyTimeoutMilliseconds) == false)
+				throw CreateBusyException(path);
+
+			return gate;
+		}
+
+		private static StorageBusyException CreateBusyException(string path)
+			=> new($"[FileStorage] '{path}' is in use by another operation; a synchronous operation doesn't " +
+				"wait for it.");
+
+		// Never [Conditional]: calling a member this platform can't run is caller input.
+		private static void ThrowIfSynchronousUnsupported()
+		{
+#if UNITY_WEBGL && !UNITY_EDITOR
+			throw new NotSupportedException(
+				"[FileStorage] Synchronous operations aren't supported on WebGL: a file is stored only once an " +
+				"asynchronous IndexedDB sync completes. Use the asynchronous members.");
+#endif
+		}
+
+		#endregion
 
 		#region Moves
 
@@ -424,7 +612,7 @@ namespace Saesentsessis.Persistence.Storage
 		/// </remarks>
 		public BoolTask MoveAsync(string source, string destination, CancellationToken cancellation = default)
 		{
-			var moved = RunOnPairAsync(source, destination, default(PendingWrite),
+			BoolTask moved = RunOnPairAsync(source, destination, default(PendingWrite),
 				static (files, from, to, _) => MoveSync(files, from, to), cancellation);
 
 			// The paths were resolved before RunOnPairAsync returned; the source key is about to stop existing.
@@ -469,20 +657,16 @@ namespace Saesentsessis.Persistence.Storage
 		private BoolTask RunOnPairAsync(string firstKey, string secondKey, PendingWrite write,
 			Func<IFileOperations, FilePaths, FilePaths, PendingWrite, bool> operation, CancellationToken cancellation)
 		{
-			var first = ResolvePaths(firstKey);
-			var second = ResolvePaths(secondKey);
-
-			// Never gated: caller input. Compared as the file system would compare them.
-			if (string.Equals(first.Live, second.Live, StringComparison.OrdinalIgnoreCase))
-				throw new ArgumentException(
-					$"[FileStorage] '{firstKey}' and '{secondKey}' are the same file ('{first.Live}').");
+			FilePaths first = ResolvePaths(firstKey);
+			FilePaths second = ResolvePaths(secondKey);
+			ThrowIfSameFile(first, second, firstKey, secondKey);
 
 #if UNITY_WEBGL && !UNITY_EDITOR
 			return RunOnPairWebGLAsync(first, second, write, operation, cancellation);
 #else
 			return PersistenceTask.RunOnThreadPool(static state =>
 			{
-				var gates = StorageGate.EnterPair(state.first.Live, state.second.Live);
+				StorageGatePair gates = StorageGate.EnterPair(state.first.Live, state.second.Live);
 
 				try
 				{
@@ -507,7 +691,7 @@ namespace Saesentsessis.Persistence.Storage
 			bool result;
 
 			// Never a blocking entry here: WebGL has one thread, and the holder may need it to finish.
-			var gates = await StorageGate.EnterPairAsync(first.Live, second.Live, cancellation);
+			StorageGatePair gates = await StorageGate.EnterPairAsync(first.Live, second.Live, cancellation);
 
 			try
 			{
@@ -523,17 +707,12 @@ namespace Saesentsessis.Persistence.Storage
 		}
 #endif
 
-		/// <summary>A write's bytes across the thread hop: only the pointer and length travel (see <see cref="WriteAsync"/>).</summary>
-		private readonly struct PendingWrite
+		// Never gated: caller input. Compared as the file system would compare them.
+		private static void ThrowIfSameFile(in FilePaths first, in FilePaths second, string firstKey, string secondKey)
 		{
-			public readonly IntPtr Pointer;
-			public readonly int Length;
-
-			public PendingWrite(IntPtr pointer, int length)
-			{
-				Pointer = pointer;
-				Length = length;
-			}
+			if (string.Equals(first.Live, second.Live, StringComparison.OrdinalIgnoreCase))
+				throw new ArgumentException(
+					$"[FileStorage] '{firstKey}' and '{secondKey}' are the same file ('{first.Live}').");
 		}
 
 		#endregion
@@ -566,8 +745,8 @@ namespace Saesentsessis.Persistence.Storage
 
 		// Unsafe code is not allowed inside async methods; the read is issued here and
 		// polled from TryReadAsync. The command buffer must stay alive until completion.
-		private static unsafe ReadHandle IssueRead(in FileHandle file, NativeArray<byte> target, NativeArray<ReadCommand> command,
-			long length)
+		private static unsafe ReadHandle IssueRead(in FileHandle file, NativeArray<byte> target,
+			NativeArray<ReadCommand> command, long length)
 		{
 			command[0] = new ReadCommand
 			{
@@ -595,7 +774,7 @@ namespace Saesentsessis.Persistence.Storage
 			if (file.IsValid() == false)
 				return;
 
-			var close = file.Close();
+			JobHandle close = file.Close();
 
 			while (close.IsCompleted == false)
 				await PersistenceTask.Yield();
@@ -609,7 +788,7 @@ namespace Saesentsessis.Persistence.Storage
 		/// </summary>
 		private static unsafe void WriteSync(IFileOperations files, in FilePaths paths, IntPtr dataPtr, int length)
 		{
-			EnsureDirectoryOf(files, paths.Live);
+			EnsureDirectoryOf(files, paths);
 
 			files.WriteAndFlush(paths.Tmp, new ReadOnlySpan<byte>((byte*)dataPtr, length));
 			Replace(files, paths.Live, paths.Tmp, paths.Bak);
@@ -652,12 +831,10 @@ namespace Saesentsessis.Persistence.Storage
 			return true;
 		}
 
-		private static void EnsureDirectoryOf(IFileOperations files, string path)
+		private static void EnsureDirectoryOf(IFileOperations files, in FilePaths paths)
 		{
-			var directory = Path.GetDirectoryName(path);
-
-			if (files.DirectoryExists(directory) == false)
-				files.CreateDirectory(directory!);
+			if (files.DirectoryExists(paths.Directory) == false)
+				files.CreateDirectory(paths.Directory);
 		}
 
 		private static bool MoveSync(IFileOperations files, FilePaths source, FilePaths destination)
@@ -665,7 +842,7 @@ namespace Saesentsessis.Persistence.Storage
 			if (Settle(files, source) == false)
 				return false;
 
-			EnsureDirectoryOf(files, destination.Live);
+			EnsureDirectoryOf(files, destination);
 			Replace(files, destination.Live, source.Live, destination.Bak);
 
 			// A .bak without its live file lists and reads as a save, so a stale one must not outlive
@@ -679,7 +856,7 @@ namespace Saesentsessis.Persistence.Storage
 			if (Settle(files, source) == false)
 				return false;
 
-			EnsureDirectoryOf(files, destination.Live);
+			EnsureDirectoryOf(files, destination);
 
 			files.CopyAndFlush(source.Live, destination.Tmp);
 			Replace(files, destination.Live, destination.Tmp, destination.Bak);
@@ -690,7 +867,7 @@ namespace Saesentsessis.Persistence.Storage
 		private static unsafe bool WriteKeepingSync(IFileOperations files, FilePaths paths, IntPtr dataPtr, int length,
 			FilePaths previous)
 		{
-			EnsureDirectoryOf(files, paths.Live);
+			EnsureDirectoryOf(files, paths);
 			files.WriteAndFlush(paths.Tmp, new ReadOnlySpan<byte>((byte*)dataPtr, length));
 
 			if (Settle(files, paths) == false)
@@ -700,7 +877,7 @@ namespace Saesentsessis.Persistence.Storage
 				return false;
 			}
 
-			EnsureDirectoryOf(files, previous.Live);
+			EnsureDirectoryOf(files, previous);
 
 			// The version being replaced steps aside first, so every crash below leaves each of the two
 			// keys with a file or a .bak to restore.
@@ -747,7 +924,7 @@ namespace Saesentsessis.Persistence.Storage
 
 			cancellation.ThrowIfCancellationRequested();
 
-			var added = Enumerate(new ListingOptions(this, _deleteLeftoversWhenListing), destination, out var deleted);
+			int added = Enumerate(new ListingOptions(this, _deleteLeftoversWhenListing), destination, out int deleted);
 
 			if (deleted > 0)
 				await Storage.WebGL.WebGLFileSystem.FlushAsync();
@@ -786,7 +963,7 @@ namespace Saesentsessis.Persistence.Storage
 
 			cancellation.ThrowIfCancellationRequested();
 
-			var deleted = DeleteLeftovers(new ListingOptions(this, true));
+			int deleted = DeleteLeftovers(new ListingOptions(this, true));
 
 			if (deleted > 0)
 				await Storage.WebGL.WebGLFileSystem.FlushAsync();
@@ -804,16 +981,20 @@ namespace Saesentsessis.Persistence.Storage
 				+ DeleteMatching(options, options.BackupPattern, options.BackupSuffix);
 		}
 
-		// The file system filters by the pattern, so a walk returns (and allocates a path for) only the files
-		// that may be leftovers. Matched again by suffix: Windows' patterns also match longer extensions. A file is deleted
-		// as the walk passes it: removing an entry already returned is defined on every platform.
+		// The file system filters by the pattern, so a walk returns (and allocates a path for) only the files that
+		// may be leftovers. Matched again by suffix: Windows' patterns also match longer extensions. A file is
+		// deleted as the walk passes it: removing an entry already returned is defined on every platform.
 		private static int DeleteMatching(in ListingOptions options, string pattern, string suffix)
 		{
-			var deleted = 0;
+			int deleted = 0;
 
-			foreach (var path in Directory.EnumerateFiles(options.RootDirectory, pattern, SearchOption.AllDirectories))
-				if (path.EndsWith(suffix, StringComparison.Ordinal) && TryDeleteLeftover(options.Files, path, options.TempSuffix))
+			foreach (string path in Directory.EnumerateFiles(options.RootDirectory, pattern,
+				SearchOption.AllDirectories))
+			{
+				if (path.EndsWith(suffix, StringComparison.Ordinal)
+					&& TryDeleteLeftover(options.Files, path, options.TempSuffix))
 					deleted++;
+			}
 
 			return deleted;
 		}
@@ -829,12 +1010,12 @@ namespace Saesentsessis.Persistence.Storage
 		/// </remarks>
 		private static bool TryDeleteLeftover(IFileOperations files, string path, string tempSuffix)
 		{
-			var isTemp = path.EndsWith(tempSuffix, StringComparison.Ordinal);
+			bool isTemp = path.EndsWith(tempSuffix, StringComparison.Ordinal);
 
 			// The key's live file: the path without its suffix (both are four characters long). A span: only a
 			// .bak needs it as a string, to ask whether the live file exists.
-			var live = path.AsSpan(0, path.Length - TempSuffix.Length);
-			var gate = StorageGate.Get(live);
+			ReadOnlySpan<char> live = path.AsSpan(0, path.Length - TempSuffix.Length);
+			StorageGateHold gate = StorageGate.Get(live);
 
 			if (gate.TryEnter() == false)
 				return false;
@@ -868,9 +1049,9 @@ namespace Saesentsessis.Persistence.Storage
 
 		private static int Enumerate(in ListingOptions options, IList<StorageKeyInfo> destination, out int deleted)
 		{
-			var rootDirectory = options.RootDirectory;
-			var suffix = options.Suffix;
-			var backupSuffix = options.BackupSuffix;
+			string rootDirectory = options.RootDirectory;
+			string suffix = options.Suffix;
+			string backupSuffix = options.BackupSuffix;
 			var directory = new DirectoryInfo(rootDirectory);
 			deleted = 0;
 
@@ -878,14 +1059,14 @@ namespace Saesentsessis.Persistence.Storage
 			if (directory.Exists == false)
 				return 0;
 
-			var added = 0;
+			int added = 0;
 
 			// EnumerateFiles yields FileInfo, so Length and LastWriteTimeUtc come from the walk
 			// itself rather than costing a second stat per file. AllDirectories because
 			// MultiFileSaveLayout puts a slot's shard files in a "slot/" subdirectory.
-			foreach (var file in directory.EnumerateFiles("*", SearchOption.AllDirectories))
+			foreach (FileInfo file in directory.EnumerateFiles("*", SearchOption.AllDirectories))
 			{
-				var name = file.Name;
+				string name = file.Name;
 				int suffixLength;
 
 				// Matched against the name rather than through the search pattern on purpose:
@@ -905,7 +1086,8 @@ namespace Saesentsessis.Persistence.Storage
 					if (File.Exists(file.FullName[..^BackupSuffix.Length]))
 					{
 						// Deleted as the walk passes it, like DeleteMatching.
-						if (options.DeleteLeftovers && TryDeleteLeftover(options.Files, file.FullName, options.TempSuffix))
+						if (options.DeleteLeftovers
+							&& TryDeleteLeftover(options.Files, file.FullName, options.TempSuffix))
 							deleted++;
 
 						continue;
@@ -922,7 +1104,7 @@ namespace Saesentsessis.Persistence.Storage
 					continue;
 				}
 
-				var key = ToKey(file.FullName, rootDirectory, suffixLength);
+				string key = ToKey(file.FullName, rootDirectory, suffixLength);
 
 				if (key == null)
 					continue;
@@ -932,6 +1114,126 @@ namespace Saesentsessis.Persistence.Storage
 			}
 
 			return added;
+		}
+
+
+		/// <summary>
+		/// Inverts <see cref="BuildPath"/>: strips the root and the extension, and normalises the
+		/// platform separator back to '/', so the result can be handed straight back to
+		/// <see cref="TryReadAsync"/>.
+		/// </summary>
+		private static string ToKey(string fullPath, string rootDirectory, int suffixLength)
+		{
+			// The walk is rooted at rootDirectory so this holds, but a junction or symlink inside it
+			// can surface a path that is not underneath — skip rather than produce a bogus key.
+			if (fullPath.StartsWith(rootDirectory, StringComparison.Ordinal) == false)
+				return null;
+
+			int start = rootDirectory.Length;
+			int length = fullPath.Length - start - suffixLength;
+
+			if (length <= 0)
+				return null;
+
+			return string.Create(length, (fullPath, start), static (span, state) =>
+			{
+				state.fullPath.AsSpan(state.start, span.Length).CopyTo(span);
+
+				// No-op on platforms where the separator already is '/'.
+				for (int i = 0; i < span.Length; i++)
+					if (span[i] == Path.DirectorySeparatorChar)
+						span[i] = '/';
+			});
+		}
+
+		#endregion
+
+		private FilePaths ResolvePaths(string key)
+		{
+			// Dictionary throws System.ArgumentNullException on null/empty string.
+			if (string.IsNullOrEmpty(key))
+				throw new InvalidPathException("Key is null or empty. Unable to build path.");
+			
+			if (_pathCache.TryGetValue(key, out FilePaths cached))
+				return cached;
+			
+			string live = BuildPath(key);
+			var paths = new FilePaths(live, live + TempSuffix, live + BackupSuffix, Path.GetDirectoryName(live));
+			_pathCache[key] = paths;
+			return paths;
+		}
+
+		// Runs once per key ever (see _pathCache) — plain concat is the right tool.
+		private string BuildPath(string key)
+		{
+			// Refused on every platform, for two reasons that are both about the key not meaning
+			// what its author thinks:
+			//   * a backslash separates directories on Windows and is an ordinary file name
+			//     character everywhere else, so one key would name a nested file on a PC and a flat
+			//     file with a backslash in its name on a phone;
+			//   * off Windows such a file can be written but not read back. Measured on Android:
+			//     File.* creates "a\b.save", and AsyncReadManager then fails with "Could not open
+			//     file". A save that stores and cannot load is worse than a key that is refused.
+			// '/' nests on every platform. Never gated: caller input.
+			if (key.IndexOf('\\') >= 0)
+				throw new InvalidPathException(
+					$"Key '{key}' contains a backslash. Use '/' to nest keys: a backslash is a directory " +
+					"separator on Windows only, and elsewhere a file named with one cannot be read back.");
+
+			string localPath = string.Create(key.Length + _fileExtension.Length + 1, (key, _fileExtension),
+				static (span, state) =>
+				{
+					state.key.AsSpan().CopyTo(span);
+					int offset = state.key.Length - 1;
+					span[++offset] = '.';
+					state._fileExtension.AsSpan().CopyTo(span[++offset..]);
+				});
+
+			// Confinement is decided on the NORMALIZED result, which is the whole point:
+			//   * Path.Combine performs no normalization at all, so "a/../../evil" survives it
+			//     verbatim and would sail through a prefix test on the combined string while
+			//     resolving somewhere else entirely;
+			//   * Combine also discards the root outright when the key is itself rooted, so
+			//     "C:\evil" simply *becomes* the path.
+			// GetFullPath collapses both cases into an absolute path that either starts with the
+			// root or does not. Ordinal, because the default StartsWith overload is culture-aware
+			// and a linguistic comparison has no business deciding a security boundary.
+			string fullPath = Path.GetFullPath(Path.Combine(_rootDirectory, localPath));
+
+			if (fullPath.StartsWith(_rootDirectory, StringComparison.Ordinal) == false)
+				throw new InvalidPathException(
+					$"Key '{key}' resolves to '{fullPath}', which is outside the save root '{_rootDirectory}'.");
+
+			// Confined but not usable: a key can still normalise to a directory rather than a file.
+			// Whether it does is runtime-dependent — CoreCLR strips trailing dots, so "..." collapses
+			// to its parent directory, while Mono keeps the component verbatim — so this fires on
+			// some runtimes and not others for the same key. It stays because where it does fire the
+			// alternative is an access-denied IOException from the write, which says nothing about
+			// the key that caused it. The extension check in the constructor is what makes the
+			// common route into this deterministic.
+			if (Path.GetFileName(fullPath.AsSpan()).IsEmpty)
+				throw new InvalidPathException(
+					$"Key '{key}' resolves to the directory '{fullPath}' rather than to a file.");
+
+			return fullPath;
+		}
+
+		/// <summary>Keys whose paths are cached. Test-only: proves deleted keys don't stay.</summary>
+		internal int CachedPathCount => _pathCache.Count;
+
+		/// <summary>
+		/// A write's bytes across the thread hop: only the pointer and length travel (see <see cref="WriteAsync"/>).
+		/// </summary>
+		private readonly struct PendingWrite
+		{
+			public readonly IntPtr Pointer;
+			public readonly int Length;
+
+			public PendingWrite(IntPtr pointer, int length)
+			{
+				Pointer = pointer;
+				Length = length;
+			}
 		}
 
 		/// <summary>What a walk of the root needs, carried across the thread hop in one value.</summary>
@@ -960,110 +1262,6 @@ namespace Saesentsessis.Persistence.Storage
 		}
 
 		/// <summary>
-		/// Inverts <see cref="BuildPath"/>: strips the root and the extension, and normalises the
-		/// platform separator back to '/', so the result can be handed straight back to
-		/// <see cref="TryReadAsync"/>.
-		/// </summary>
-		private static string ToKey(string fullPath, string rootDirectory, int suffixLength)
-		{
-			// The walk is rooted at rootDirectory so this holds, but a junction or symlink inside it
-			// can surface a path that is not underneath — skip rather than produce a bogus key.
-			if (fullPath.StartsWith(rootDirectory, StringComparison.Ordinal) == false)
-				return null;
-
-			var start = rootDirectory.Length;
-			var length = fullPath.Length - start - suffixLength;
-
-			if (length <= 0)
-				return null;
-
-			return string.Create(length, (fullPath, start), static (span, state) =>
-			{
-				state.fullPath.AsSpan(state.start, span.Length).CopyTo(span);
-
-				// No-op on platforms where the separator already is '/'.
-				for (var i = 0; i < span.Length; i++)
-					if (span[i] == Path.DirectorySeparatorChar)
-						span[i] = '/';
-			});
-		}
-
-		#endregion
-
-		private FilePaths ResolvePaths(string key)
-		{
-			// Dictionary throws System.ArgumentNullException on null/empty string.
-			if (string.IsNullOrEmpty(key))
-				throw new InvalidPathException("Key is null or empty. Unable to build path.");
-			
-			if (_pathCache.TryGetValue(key, out var cached))
-				return cached;
-			
-			var live = BuildPath(key);
-			var paths = new FilePaths(live, live + TempSuffix, live + BackupSuffix);
-			_pathCache[key] = paths;
-			return paths;
-		}
-
-		// Runs once per key ever (see _pathCache) — plain concat is the right tool.
-		private string BuildPath(string key)
-		{
-			// Refused on every platform, for two reasons that are both about the key not meaning
-			// what its author thinks:
-			//   * a backslash separates directories on Windows and is an ordinary file name
-			//     character everywhere else, so one key would name a nested file on a PC and a flat
-			//     file with a backslash in its name on a phone;
-			//   * off Windows such a file can be written but not read back. Measured on Android:
-			//     File.* creates "a\b.save", and AsyncReadManager then fails with "Could not open
-			//     file". A save that stores and cannot load is worse than a key that is refused.
-			// '/' nests on every platform. Never gated: caller input.
-			if (key.IndexOf('\\') >= 0)
-				throw new InvalidPathException(
-					$"Key '{key}' contains a backslash. Use '/' to nest keys: a backslash is a directory " +
-					"separator on Windows only, and elsewhere a file named with one cannot be read back.");
-
-			var localPath = string.Create(key.Length + _fileExtension.Length + 1, (key, _fileExtension),
-				static (span, state) =>
-				{
-					state.key.AsSpan().CopyTo(span);
-					var offset = state.key.Length - 1;
-					span[++offset] = '.';
-					state._fileExtension.AsSpan().CopyTo(span[++offset..]);
-				});
-
-			// Confinement is decided on the NORMALIZED result, which is the whole point:
-			//   * Path.Combine performs no normalization at all, so "a/../../evil" survives it
-			//     verbatim and would sail through a prefix test on the combined string while
-			//     resolving somewhere else entirely;
-			//   * Combine also discards the root outright when the key is itself rooted, so
-			//     "C:\evil" simply *becomes* the path.
-			// GetFullPath collapses both cases into an absolute path that either starts with the
-			// root or does not. Ordinal, because the default StartsWith overload is culture-aware
-			// and a linguistic comparison has no business deciding a security boundary.
-			var fullPath = Path.GetFullPath(Path.Combine(_rootDirectory, localPath));
-
-			if (fullPath.StartsWith(_rootDirectory, StringComparison.Ordinal) == false)
-				throw new InvalidPathException(
-					$"Key '{key}' resolves to '{fullPath}', which is outside the save root '{_rootDirectory}'.");
-
-			// Confined but not usable: a key can still normalise to a directory rather than a file.
-			// Whether it does is runtime-dependent — CoreCLR strips trailing dots, so "..." collapses
-			// to its parent directory, while Mono keeps the component verbatim — so this fires on
-			// some runtimes and not others for the same key. It stays because where it does fire the
-			// alternative is an access-denied IOException from the write, which says nothing about
-			// the key that caused it. The extension check in the constructor is what makes the
-			// common route into this deterministic.
-			if (Path.GetFileName(fullPath.AsSpan()).IsEmpty)
-				throw new InvalidPathException(
-					$"Key '{key}' resolves to the directory '{fullPath}' rather than to a file.");
-
-			return fullPath;
-		}
-
-		/// <summary>Keys whose paths are cached. Test-only: proves deleted keys don't stay.</summary>
-		internal int CachedPathCount => _pathCache.Count;
-
-		/// <summary>
 		/// A key's file and the two the crash-safe write uses next to it, resolved and cached together so
 		/// no read, write, existence check or delete builds a path string.
 		/// </summary>
@@ -1073,11 +1271,15 @@ namespace Saesentsessis.Persistence.Storage
 			public readonly string Tmp;
 			public readonly string Bak;
 
-			public FilePaths(string live, string tmp, string bak)
+			/// <summary>The folder the files are in, resolved once with the rest, so a write never builds it.</summary>
+			public readonly string Directory;
+
+			public FilePaths(string live, string tmp, string bak, string directory)
 			{
 				Live = live;
 				Tmp = tmp;
 				Bak = bak;
+				Directory = directory;
 			}
 		}
 

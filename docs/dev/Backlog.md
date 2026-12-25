@@ -4,6 +4,19 @@ Known issues and ideas not scheduled for a release yet. Newest first.
 
 ## Issues
 
+### Style pass over the older package code (deferred by the user 2026-12-12)
+
+- **Done:** the code written for 0.8.0's immediate saves, leftovers and native file operations follows
+  `~/.claude/docs/csharp-unity-code-style.md` (2026-12-12).
+- **Open:** the rest of the package: `var` where the type isn't obvious (scalars, `out var`, method results),
+  lines past 120 columns (async test signatures across the whole suite), two-part test names instead of
+  `Subject_Condition_Expectation`, member order in older files (`SaveManager` has methods after its nested types).
+- **Decided (2026-12-26):** the two layout write calls new in 0.8.0 take a `LayoutWrite` struct; `ISaveLayout.WriteAsync`
+  keeps its parameters (released API, custom layouts implement it).
+- **Recommended, the user hasn't said otherwise:** `Populate` keeps throwing `NotSupportedException` when a storage
+  can't list (the released `PopulateAsync` does); `StorageBusyException` stays (a Try/bool result would need a third
+  outcome on every synchronous storage call).
+
 ### Struct shards without boxing (raised by the user 2026-12-09; to think through, no design yet)
 
 - **Now:** only classes can be shards. `IDataShard` says implementations must be reference types and `ShardStore`

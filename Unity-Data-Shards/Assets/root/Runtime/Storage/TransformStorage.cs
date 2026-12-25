@@ -31,7 +31,8 @@ namespace Saesentsessis.Persistence.Storage
 	/// takes a second pair, which then stays in the pool. Peak memory is therefore two buffers of the
 	/// largest transformed value per write that was in flight at once.
 	/// </remarks>
-	public sealed class TransformStorage : IStorage, IListableStorage, IMovableStorage, ICleanableStorage
+	public sealed class TransformStorage : IStorage, IListableStorage, IMovableStorage, ICleanableStorage,
+		ISynchronousStorage
 	{
 		private readonly IStorage _inner;
 		private readonly IStorageTransform[] _transforms;
@@ -94,6 +95,10 @@ namespace Saesentsessis.Persistence.Storage
 			inner?.Dispose();
 		}
 
+		/// <inheritdoc />
+		/// <remarks>When the wrapped storage's do: the chain itself always runs synchronously.</remarks>
+		public bool SupportsSynchronous => StorageKeyOperations.AsSynchronous(_inner) != null;
+
 		public async StorageReadTask TryReadAsync(string key, Allocator allocator, CancellationToken cancellation = default)
 		{
 			if (_transforms.Length == 0)
@@ -105,7 +110,7 @@ namespace Saesentsessis.Persistence.Storage
 				return StorageReadResult.NotFound;
 
 			// Synchronous from here on, so the pair is back in the pool before anything else runs.
-			var pair = RentPair();
+			BufferPair pair = RentPair();
 
 			try
 			{
@@ -128,7 +133,7 @@ namespace Saesentsessis.Persistence.Storage
 
 			// `transformed` lives in the rented pair, which this write keeps until the inner write has
 			// completed: the IStorage lifetime contract. Another write meanwhile rents its own pair.
-			var pair = RentPair();
+			BufferPair pair = RentPair();
 
 			try
 			{
@@ -207,7 +212,7 @@ namespace Saesentsessis.Persistence.Storage
 			if (_transforms.Length == 0)
 				return await KeepAndWriteInnerAsync(key, data, previousKey, cancellation);
 
-			var pair = RentPair();
+			BufferPair pair = RentPair();
 
 			try
 			{
@@ -232,6 +237,101 @@ namespace Saesentsessis.Persistence.Storage
 
 		public BoolTask ExistsAsync(string key, CancellationToken cancellation = default)
 			=> _inner.ExistsAsync(key, cancellation);
+
+		#region Synchronous
+
+		/// <inheritdoc />
+		public StorageReadResult TryRead(string key, Allocator allocator)
+		{
+			ISynchronousStorage inner = RequireSynchronousInner();
+
+			if (_transforms.Length == 0)
+				return inner.TryRead(key, allocator);
+
+			StorageReadResult read = inner.TryRead(key, Allocator.Persistent);
+
+			if (read.Found == false)
+				return StorageReadResult.NotFound;
+
+			BufferPair pair = RentPair();
+
+			try
+			{
+				return new StorageReadResult(ReverseChain(read.Data, allocator, pair));
+			}
+			finally
+			{
+				ReturnPair(pair);
+				read.Data.Dispose();
+			}
+		}
+
+		/// <inheritdoc />
+		public void Write(string key, NativeArray<byte> data)
+		{
+			ISynchronousStorage inner = RequireSynchronousInner();
+
+			if (_transforms.Length == 0)
+			{
+				inner.Write(key, data);
+				return;
+			}
+
+			BufferPair pair = RentPair();
+
+			try
+			{
+				inner.Write(key, ApplyChain(data, pair));
+			}
+			finally
+			{
+				ReturnPair(pair);
+			}
+		}
+
+		/// <inheritdoc />
+		/// <remarks>The chain runs on <paramref name="data"/> once; the previous value moves as stored.</remarks>
+		public bool WriteKeepingPrevious(string key, NativeArray<byte> data, string previousKey)
+		{
+			StorageKeyOperations.ThrowIfInvalid(this, key, previousKey);
+			ISynchronousStorage inner = RequireSynchronousInner();
+
+			if (_transforms.Length == 0)
+				return inner.WriteKeepingPrevious(key, data, previousKey);
+
+			BufferPair pair = RentPair();
+
+			try
+			{
+				return inner.WriteKeepingPrevious(key, ApplyChain(data, pair), previousKey);
+			}
+			finally
+			{
+				ReturnPair(pair);
+			}
+		}
+
+		/// <inheritdoc />
+		/// <remarks>Moves the stored bytes as they are: the chain never runs.</remarks>
+		public bool Move(string source, string destination)
+		{
+			StorageKeyOperations.ThrowIfInvalid(this, source, destination);
+			return RequireSynchronousInner().Move(source, destination);
+		}
+
+		/// <inheritdoc />
+		public void Delete(string key) => RequireSynchronousInner().Delete(key);
+
+		/// <inheritdoc />
+		public int Populate(IList<StorageKeyInfo> destination) => RequireSynchronousInner().Populate(destination);
+
+		// Never [Conditional]: calling the synchronous members over a storage without them is caller input.
+		private ISynchronousStorage RequireSynchronousInner()
+			=> StorageKeyOperations.AsSynchronous(_inner) ?? throw new NotSupportedException(
+				$"[TransformStorage] The wrapped {_inner.GetType().Name} has no synchronous operations here, so this " +
+				"chain has none either.");
+
+		#endregion
 
 		public TaskType DeleteAsync(string key, CancellationToken cancellation = default)
 			=> _inner.DeleteAsync(key, cancellation);

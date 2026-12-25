@@ -154,6 +154,16 @@ write it under the new key (`StorageKeyOperations`), which works on every storag
 - **Crash safety:** a value is never lost. A move leaves it under one of the two keys; a keeping write leaves `key`
   with the old value or the new one, as a plain write does.
 
+## Saving immediately: ISynchronousStorage
+
+Implement `ISynchronousStorage` when your medium can store a value before the call returns (a local file, an in-memory
+store), so `SaveManager.TrySaveImmediately` can save over it. The members mirror the asynchronous ones: `TryRead`,
+`Write`, `WriteKeepingPrevious`, `Move`, `Delete`, `Populate` (throw `NotSupportedException` when you can't list), and
+`SupportsSynchronous`, false where they don't work on this platform. Keep the crash safety of the asynchronous
+members. A member that would wait for an operation that may need the calling thread should give up and throw
+`StorageBusyException` instead; `StorageKeyOperations.AsSynchronous(storage)` tells a decorator whether its inner
+storage has them.
+
 ## Writing an IStorageTransform
 
 A transform is a reversible step in a [`TransformStorage`](TransformStorage.md) chain: `Apply` on write, `Reverse` on
