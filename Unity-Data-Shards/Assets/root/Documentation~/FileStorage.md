@@ -96,24 +96,27 @@ costs twice both. An [immediate save](SaveManager.md#saving-immediately) spends 
 
 ### Allocations
 
-`FileStorage` calls the OS directly, so reading, writing, renaming and deleting a file allocate no managed memory, and
-a write goes from the save's memory to the file with no copy:
+On most platforms `FileStorage` calls the OS directly, so reading, writing, renaming and deleting a file allocate no
+managed memory, and a write goes from the save's memory to the file with no copy:
 
 | Platform | Through |
 |---|---|
 | Windows (Editor and players) | kernel32 |
 | Android | libc |
 | macOS, Linux (Editors and players) | the C library's non-variadic functions (`fopen`, `fwrite`, `rename`...) |
-| iOS, WebGL | a C source plug-in the package ships (`Runtime/Plugins/Native/PersistenceFileIO.c`), compiled into the player by Xcode or Emscripten |
-| Consoles, UWP | `System.IO` |
+| WebGL | a C source plug-in the package ships (`Runtime/Plugins/Native/PersistenceFileIO.c`), compiled into the player by Emscripten |
+| iOS, consoles, UWP | `System.IO` |
 
 `System.IO` allocates about 0.9 KB per call on Unity's runtimes (path handling) and 3.6 KB per opened file, so one
 crash-safe write costs about 10 KB of garbage where it is still used. Paths too long for the classic Windows APIs
 (260 characters) or for a 1 KB UTF-8 buffer elsewhere fall back to `System.IO` too.
 
-iOS and WebGL go through a plug-in because `open` is variadic: Apple's arm64 ABI passes variadic arguments on the
-stack and WebAssembly through a memory pointer, so neither can call it through a plain P/Invoke. macOS uses only
-non-variadic functions for the same reason.
+WebGL goes through a plug-in because `open` is variadic: WebAssembly passes variadic arguments through a memory
+pointer, so a plain P/Invoke can't call it. Apple's arm64 ABI has the same problem (it passes them on the stack), so
+macOS uses only non-variadic functions.
+
+iOS has a native implementation too (the same plug-in), but it is off because it hasn't been tested on a device. To
+try it, add `PERSISTENCE_NATIVE_IOS_FILES` to the scripting define symbols for iOS.
 
 ### Leftovers
 

@@ -30,6 +30,11 @@
     },
     "samples": [
         {
+            "displayName": "Save Demo",
+            "description": "Start here: a scene with a tiny game and its save menu. Save under any name, load, undo a save, delete, and list saves with a summary. Needs no extra package.",
+            "path": "Samples~/Demo"
+        },
+        {
             "displayName": "Backups",
             "description": "A save policy on slot versions: the previous save kept as 'old', timed automatic backups, manual backups, and a load that restores the newest version that loads. Needs no extra package.",
             "path": "Samples~/Backups"

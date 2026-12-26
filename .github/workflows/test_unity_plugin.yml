@@ -129,7 +129,7 @@ jobs:
           # it), so both samples' tests run in every variant.
           python3 .github/scripts/configure_test_project.py "$PROJECT_PATH" \
             --defines "$DEFINES" --unitask "$UNITASK_VERSION" --newtonsoft "$NEWTONSOFT_VERSION" \
-            --samples "Backups;Autosave"
+            --samples "Demo;Backups;Autosave"
           git --no-pager diff --stat -- "$PROJECT_PATH"
 
       # --------------------------------------------------------------------- #

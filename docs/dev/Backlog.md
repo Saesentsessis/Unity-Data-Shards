@@ -58,8 +58,7 @@ Known issues and ideas not scheduled for a release yet. Newest first.
   `PERSISTENCE_LEGACY_LIFECYCLE` define.
 - **Checked on 6000.7.0b4** (package installed by `file:` path in a clean project): compiles, and the analyzer raised
   **no UAL0010**; it is not established whether it inspects packages at all. It did warn about
-  `[Conditional("DEVELOPMENT_BUILD")]` in `SaveManager.cs` (UAC0009: the directive is deprecated) and
-  `AppDomain.GetAssemblies()` in `SubclassPickerDrawer.cs` (UAC0005: may return unloaded assemblies).
+  `[Conditional("DEVELOPMENT_BUILD")]` in `SaveManager.cs` (UAC0009: the directive is deprecated).
 
 ### Check the two things the Save Viewer work left unverified (2026-12-08, from the 2026-07-30 design notes)
 

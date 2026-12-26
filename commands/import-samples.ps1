@@ -9,12 +9,12 @@
     earlier copy. Assets/Samples is git-ignored: Samples~ stays the only source, so edit there and import
     again. A sample's tests (its Tests folder) then run with the rest of the suite.
 
-    Only samples whose dependencies the dev project has are imported by default (Backups needs none,
+    Only samples whose dependencies the dev project has are imported by default (Demo and Backups need none,
     Autosave needs Collections.Specialized, which the dev manifest lists); the serializer and compression
     samples need their libraries installed first.
 
 .PARAMETER Name
-    The samples to import (folder names under Samples~). Default: Backups, Autosave.
+    The samples to import (folder names under Samples~). Default: Demo, Backups, Autosave.
 
 .PARAMETER Remove
     Deletes the imported copies instead.
@@ -26,7 +26,7 @@
     ./commands/import-samples.ps1 -Remove
 #>
 param(
-    [string[]] $Name = @('Backups', 'Autosave'),
+    [string[]] $Name = @('Demo', 'Backups', 'Autosave'),
     [switch] $Remove
 )
 

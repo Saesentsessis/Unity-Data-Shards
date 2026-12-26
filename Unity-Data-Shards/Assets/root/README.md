@@ -96,6 +96,8 @@ samples.
 backups, listed, loaded and restored through `SaveManager`. With `FileStorage` keeping the previous
 save is a rename, no extra I/O; multi-file versions share the shard files that didn't change. The
 Backups sample adds timed automatic backups and a load that restores the newest version that loads.
+- **Save Demo sample:** a scene with a tiny game and its save menu: save under any name, load, undo a save, delete,
+and list saves with a summary. The place to start.
 - **Autosave sample:** saves on a timer, on pause, focus loss and quit, keeps the last few autosaves as
 versions of one slot, and lets the game block triggers while it mustn't be saved (a cutscene, a fight), with a
 window that shows who blocks what. Needs `com.saesentsessis.unity-collections-specialized`.
@@ -167,61 +169,73 @@ How it works inside: [Technical Deep Dive](https://github.com/Saesentsessis/Unit
 
 ## Quick Start
 
-Define a shard — a plain class with a stable identity and (optionally) dirty tracking:
+A piece of save data is a **shard**: a plain class with a stable id. The game has one player, so a constant id is
+enough. Paste both classes into one file named `Game.cs` and put `Game` on an object in a scene:
 
 ```csharp
 using System;
-using Saesentsessis.Persistence.Core;
-using UnityEngine;
-
-[Serializable]
-[ShardSchema(1)]
-public class PlayerShard : IDataShard
-{
-    [SerializeField] private SerializableGuid id;
-    [SerializeField] public int level;
-    [SerializeField] public float health;
-
-    [NonSerialized] private bool _dirty = true;
-
-    public PlayerShard() { }
-    public PlayerShard(Guid guid) => id = guid;
-
-    public SerializableGuid Identifier => id;
-    public bool IsDirty => _dirty;
-    public void ClearDirty() => _dirty = false;
-    public void MarkDirty() => _dirty = true;
-}
-```
-
-Shards must be classes. To save structs, wrap them in one class shard: see
-[Saving structs](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/IDataShard.md#saving-structs).
-
-Wire up a pipeline and save:
-
-```csharp
 using Saesentsessis.Persistence;
+using Saesentsessis.Persistence.Core;
 using Saesentsessis.Persistence.Layout;
 using Saesentsessis.Persistence.Serialization;
 using Saesentsessis.Persistence.Storage;
+using UnityEngine;
 
-var storage = new FileStorage();                    // Application.persistentDataPath
-var layout  = new SingleFileSaveLayout(storage);    // one checksummed file per slot
-var manager = new SaveManager(new UnityJsonSerializer(), layout);
+[Serializable]
+public class PlayerData : IDataShard
+{
+    public static readonly SerializableGuid Id = SerializableGuidExtensions.Compute("player");
 
-var store = new ShardStore();
-store.Add(new PlayerShard(Guid.NewGuid()) { level = 3, health = 87.5f });
+    public int level = 1;
+    public float health = 100f;
 
-await manager.SaveAsync("slot-1", store);
+    public SerializableGuid Identifier => Id;
+}
 
-var loaded = await manager.LoadAsStoreAsync("slot-1");
-loaded.TryGet<PlayerShard>(playerId, out var player);
+public class Game : MonoBehaviour
+{
+    private SaveManager _saves;
+    private ShardStore _store;
+    private PlayerData _player;
+
+    private async void Start()
+    {
+        // JSON, one checksummed file per slot, under Application.persistentDataPath.
+        _saves = new SaveManager(new UnityJsonSerializer(), new SingleFileSaveLayout(new FileStorage()));
+
+        LoadResult result = await _saves.TryLoadAsStoreAsync("slot-1");
+
+        if (result.Status != LoadStatus.NotFound)
+            result.ThrowIfFailed();     // damaged or unreadable: don't start a new game over it
+
+        _store = result.Shards.AsShardStore();
+
+        if (_store.TryGet(PlayerData.Id, out _player) == false)
+            _store.Add(_player = new PlayerData());     // first launch
+    }
+
+    public async void Save()
+    {
+        _player.level++;
+        await _saves.SaveAsync("slot-1", _store);
+    }
+
+    private void OnDestroy() => _saves?.Dispose();
+}
 ```
 
 > [!WARNING]
-> Shards must not be mutated while a save is in flight. With background serialization
-> enabled, shard data is read on a thread-pool thread — a mid-save mutation is a data
-> race, and its dirty flag would be lost by the post-save `ClearDirty` pass.
+> Don't change shards while a save is running: they are read on a background thread, so a change then may be saved half
+> or not at all.
+
+From here:
+
+- **See it in a scene:** import the **Save Demo** sample (Package Manager > Unity Data Shards > Samples): a tiny game
+  with a save menu, whose `GameSaves.cs` is a complete save system to copy.
+- **Many objects of a kind** (enemies, chests): give each shard its own stored id, and add dirty tracking so that
+  `MultiFileSaveLayout` writes only what changed. See [Data Shard](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/IDataShard.md).
+- **Structs** go inside a class shard: [Saving structs](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/IDataShard.md#saving-structs).
+- **When a load fails:** [Loading without exceptions](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/SaveManager.md#loading-without-exceptions).
 
 ## Performance
 
