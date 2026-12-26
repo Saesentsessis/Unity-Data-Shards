@@ -269,7 +269,7 @@ namespace Saesentsessis.Persistence.Storage
 		/// <remarks>
 		/// <para>
 		/// PlayerPrefs has no enumeration API, so this reads the store Unity itself writes to — the
-		/// registry on Windows, the plist on macOS, the prefs file on Linux (players and the editor
+		/// registry on Windows, the user's preferences on macOS, the prefs file on Linux (players and the editor
 		/// on all three) and <c>SharedPreferences</c> on Android. Platforms without a reader
 		/// throw <see cref="NotSupportedException"/>: silently returning zero would be
 		/// indistinguishable from "no saves exist", which is the one answer a load-game screen must

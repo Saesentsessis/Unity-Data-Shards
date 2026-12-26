@@ -7,9 +7,8 @@ using Saesentsessis.Persistence.Utils;
 namespace Saesentsessis.Persistence.Tests
 {
 	/// <summary>
-	/// The Unity preferences XML parser behind the Linux reader. Ungated for the same reason as
-	/// <see cref="PlistKeyReaderTests"/>: the format has no Linux dependency, so gating it would put
-	/// it beyond reach of anyone not building on Linux.
+	/// The Unity preferences XML parser behind the Linux reader. Ungated: the format has no Linux
+	/// dependency, so gating it would put it beyond reach of anyone not building on Linux.
 	/// </summary>
 	public class UnityPrefsXmlReaderTests
 	{

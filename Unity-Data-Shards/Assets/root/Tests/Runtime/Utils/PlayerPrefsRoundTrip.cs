@@ -13,7 +13,7 @@ namespace Saesentsessis.Persistence.Tests
 	/// Shared because the claim is identical on every platform, and because the thing it proves —
 	/// that the store the reader opened is the store PlayerPrefs writes to — is precisely what no
 	/// unit test can establish. Every reader resolves a location from a rule that could be wrong:
-	/// the Windows editor and player registry branches differ, the macOS plist name is probed
+	/// the Windows editor and player registry branches differ, the macOS domain is probed
 	/// across three candidates because sources disagree, and Linux depends on
 	/// <c>XDG_CONFIG_HOME</c>. Each of those failures looks exactly like "there are no saves",
 	/// which is why it has to be tested on the machine rather than reasoned about.

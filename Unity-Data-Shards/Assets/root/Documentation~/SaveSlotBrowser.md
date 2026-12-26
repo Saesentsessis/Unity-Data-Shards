@@ -126,7 +126,7 @@ keys exist. Values are still read through `PlayerPrefs`.
 | Platform                    | Store read                                                    | Notes                                                       |
 |-----------------------------|---------------------------------------------------------------|-------------------------------------------------------------|
 | Windows (player and Editor) | Registry, `HKCU\Software\<company>\<product>`                 | The Editor reads its own branch, `HKCU\Software\Unity\UnityEditor\<company>\<product>`. |
-| macOS                       | The `NSUserDefaults` property list under `~/Library/Preferences` | Binary `bplist00`; several known file names are tried.    |
+| macOS                       | The user's preferences (`NSUserDefaults`)                     | Asks macOS, not the file, which is seconds behind.          |
 | Linux                       | `~/.config/unity3d/<company>/<product>/prefs`                 | Honours `XDG_CONFIG_HOME`.                                  |
 | Android                     | `SharedPreferences` `<package>.v2.playerprefs`                | **Requires the Android PlayerPrefs Reader sample.**         |
 | iOS, tvOS, WebGL, consoles  | Nothing                                                        | `PopulateAsync` throws `NotSupportedException`; use `FileStorage` there. |

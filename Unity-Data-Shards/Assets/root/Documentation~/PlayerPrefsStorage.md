@@ -109,7 +109,7 @@ still read through `PlayerPrefs`; the platform readers only answer which keys ex
 | Platform                    | Store read                                                    | Notes                                                    |
 |-----------------------------|---------------------------------------------------------------|----------------------------------------------------------|
 | Windows (player and Editor) | Registry: `HKCU\Software\<company>\<product>`; the Editor uses `HKCU\Software\Unity\UnityEditor\<company>\<product>` | Both handled |
-| macOS                       | `NSUserDefaults` property list under `~/Library/Preferences`  | File name probed across the known shapes                 |
+| macOS                       | The user's preferences (`NSUserDefaults`)                     | Asks macOS, not the file, which is seconds behind        |
 | Linux                       | `~/.config/unity3d/<company>/<product>/prefs`                 | Honours `XDG_CONFIG_HOME`                                |
 | Android                     | `SharedPreferences` `<package>.v2.playerprefs`                | **Requires the Android PlayerPrefs Reader sample**       |
 | iOS, tvOS, WebGL, consoles  | -                                                             | Throws `NotSupportedException`; use `FileStorage`        |
@@ -134,7 +134,7 @@ await browser.PopulateAsync(slots);
   them to slots as usual (also the `slot/<hex>` keys of [`MultiFileSaveLayout`](MultiFileSaveLayout.md)).
 - **An unsupported platform throws rather than returning nothing.** An empty list would read as "no saves exist",
   which a load-game screen must never show by mistake.
-- **The listing reads the store on disk.** With `FlushOnWrite` off, a key written since the last `PlayerPrefs.Save()`
+- **The listing reads the store, not PlayerPrefs.** With `FlushOnWrite` off, a key written since the last `PlayerPrefs.Save()`
   may not be listed yet.
 
 See [Save Slot Browser](SaveSlotBrowser.md) for the browser itself.
