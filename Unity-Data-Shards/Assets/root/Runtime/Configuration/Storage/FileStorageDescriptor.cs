@@ -28,7 +28,11 @@ namespace Saesentsessis.Persistence.Configuration.Storage
 		[Tooltip("Every listing deletes the .tmp and stale .bak files crashed writes left behind. Needs Safe Concurrency.")]
 		[SerializeField] private bool deleteLeftoversWhenListing;
 
+		[Tooltip("Reads every written file back and compares it before it replaces the old save. One more read per file.")]
+		[SerializeField] private bool verifyWrites;
+
 		/// <inheritdoc />
-		public IStorage Create() => new FileStorage(rootDirectory, fileExtension, deleteLeftoversWhenListing);
+		public IStorage Create()
+			=> new FileStorage(rootDirectory, fileExtension, deleteLeftoversWhenListing, verifyWrites);
 	}
 }

@@ -55,7 +55,7 @@ The browser holds no state and owns nothing: it doesn't dispose the storage, and
 
 | Member              | Description                                                                                                  |
 |---------------------|--------------------------------------------------------------------------------------------------------------|
-| `Slot`              | The slot name, as `SaveManager` accepts it.                                                                  |
+| `Slot`              | The slot name, as `SaveManager` accepts it. [`SlotName.TryGetName`](SlotName.md) turns it back into a typed name. |
 | `TotalBytes`        | Bytes the slot occupies across all its keys, as stored (still compressed and encrypted).                    |
 | `KeyCount`          | Storage keys the slot uses: 1 with a single-file layout, 1 + the number of shards with a multi-file one.    |
 | `ModifiedUtcTicks`  | The latest write time across the slot's keys, in UTC ticks; 0 when the storage doesn't know.                |

@@ -110,13 +110,14 @@ namespace Saesentsessis.Persistence.Layout
 			var read = await _storage.TryReadAsync(key, allocator, cancellation);
 
 			if (!read.Found)
-				throw new InvalidOperationException(key == slot
-					? $"No save found for slot '{slot}'."
-					: $"No version '{key[(slot.Length + 1)..]}' found for slot '{slot}'.");
+				throw key == slot
+					? SaveNotFoundException.ForSlot(slot)
+					: SaveNotFoundException.ForVersion(slot, key[(slot.Length + 1)..]);
 
 			try
 			{
-				var result = Unpack(read.Data, allocator);
+				SaveLayoutResult result = Unpack(read.Data, allocator);
+				result.RecoveredFromCrash = read.RecoveredFromCrash;
 				_metadata.Observe(slot, key == slot ? null : key[(slot.Length + 1)..], result.Envelope);
 
 				return result;
@@ -290,7 +291,7 @@ namespace Saesentsessis.Persistence.Layout
 			var read = await _storage.TryReadAsync(key, Allocator.Persistent, cancellation);
 
 			if (read.Found == false)
-				throw new InvalidOperationException($"No version '{version}' found for slot '{slot}'.");
+				throw SaveNotFoundException.ForVersion(slot, version);
 
 			var metadata = default(StorageReadResult);
 

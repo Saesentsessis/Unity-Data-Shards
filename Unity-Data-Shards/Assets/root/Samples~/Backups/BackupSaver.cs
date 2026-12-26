@@ -3,7 +3,6 @@ using System;
 using System.Collections.Concurrent;
 #endif
 using System.Collections.Generic;
-using System.Runtime.ExceptionServices;
 using System.Threading;
 using Saesentsessis.Persistence.Core;
 #if PERSISTENCE_HAS_UNITASK
@@ -141,27 +140,26 @@ namespace Saesentsessis.Persistence.Samples.Backups
 		}
 
 		/// <summary>
-		/// Loads the slot; when the live save fails its checks (<see cref="SaveCorruptedException"/>), loads
-		/// the first version that passes them instead (<c>old</c>, then backups newest first), makes it the live save, and keeps the damaged one as
-		/// <c>backup_damaged-&lt;now&gt;</c> when the policy says so. Throws the live save's error when no
+		/// Loads the slot; when the live save is damaged (<see cref="LoadStatus.Corrupted"/>), loads the first
+		/// version that isn't instead (<c>old</c>, then backups newest first), makes it the live save, and keeps the
+		/// damaged one as <c>backup_damaged-&lt;now&gt;</c> when the policy says so. Throws the live save's error when no
 		/// version loads either.
 		/// </summary>
 		/// <remarks>
-		/// Only damage the package detects (checksums, missing files, unreadable structure) triggers a restore;
-		/// an exception from your serializer or a migration is rethrown as is. <c>old</c> is tried first (it
+		/// Only damage the package detects (checksums, missing files, unreadable structure) triggers a restore. Any
+		/// other failure is thrown as it is and changes nothing: an exception from your serializer or a migration, a
+		/// storage that can't be read, and a save from a newer version of the game, which an older backup must not
+		/// replace. <c>old</c> is tried first (it
 		/// is the save just before the live one), then the backups, newest first.
 		/// </remarks>
 		public async RecoveredLoadTask LoadOrRestoreAsync(string slot, CancellationToken cancellation = default)
 		{
-			ExceptionDispatchInfo failure;
+			LoadResult live = await _manager.TryLoadAsync(slot, cancellation);
 
-			try
+			if (live.Status != LoadStatus.Corrupted)
 			{
-				return new RecoveredLoad(await _manager.LoadAsync(slot, cancellation), null, null);
-			}
-			catch (SaveCorruptedException exception)
-			{
-				failure = ExceptionDispatchInfo.Capture(exception);
+				live.ThrowIfFailed();
+				return new RecoveredLoad(live.Shards, null, null);
 			}
 
 			var versions = new List<SlotVersionInfo>();
@@ -176,15 +174,14 @@ namespace Saesentsessis.Persistence.Samples.Backups
 
 			foreach (var version in versions)
 			{
-				try
-				{
-					// Loaded only to check it: the restore below makes it the live save, loaded again.
-					DisposeAll(await _manager.LoadVersionAsync(slot, version.Name, cancellation));
-				}
-				catch (SaveCorruptedException)
-				{
+				LoadResult check = await _manager.TryLoadVersionAsync(slot, version.Name, cancellation);
+
+				if (check.Status == LoadStatus.Corrupted || check.Status == LoadStatus.UnsupportedVersion)
 					continue;
-				}
+
+				// Loaded only to check it: the restore below makes it the live save, loaded again.
+				check.ThrowIfFailed();
+				DisposeAll(check.Shards);
 
 				var damaged = _policy.KeepDamaged ? SlotVersionNames.Backup(BackupPolicy.DamagedTag, Now()) : null;
 				await _manager.RestoreVersionAsync(slot, version.Name, damaged, cancellation);
@@ -194,7 +191,7 @@ namespace Saesentsessis.Persistence.Samples.Backups
 				return new RecoveredLoad(await _manager.LoadAsync(slot, cancellation), version.Name, damaged);
 			}
 
-			failure.Throw();
+			live.ThrowIfFailed();
 			return default;
 		}
 

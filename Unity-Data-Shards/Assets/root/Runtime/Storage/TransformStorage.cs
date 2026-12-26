@@ -43,6 +43,10 @@ namespace Saesentsessis.Persistence.Storage
 		private readonly Stack<BufferPair> _pairs = new();
 		private bool _isDisposed;
 
+		// One transform instance runs one call at a time (IStorageTransform promises it), but two slots' operations may
+		// meet here, one of them on the thread pool.
+		private readonly object _chainLock = new();
+
 		/// <summary>
 		/// Wraps <paramref name="inner"/> in a transform chain that this storage owns.
 		/// </summary>
@@ -99,6 +103,11 @@ namespace Saesentsessis.Persistence.Storage
 		/// <remarks>When the wrapped storage's do: the chain itself always runs synchronously.</remarks>
 		public bool SupportsSynchronous => StorageKeyOperations.AsSynchronous(_inner) != null;
 
+		/// <inheritdoc />
+		/// <remarks>When the wrapped storage's can: the chain then runs on the thread pool as well.</remarks>
+		public bool CanRunOffMainThread
+			=> StorageKeyOperations.AsSynchronous(_inner) is { CanRunOffMainThread: true };
+
 		public async StorageReadTask TryReadAsync(string key, Allocator allocator, CancellationToken cancellation = default)
 		{
 			if (_transforms.Length == 0)
@@ -114,7 +123,7 @@ namespace Saesentsessis.Persistence.Storage
 
 			try
 			{
-				return new StorageReadResult(ReverseChain(inner.Data, allocator, pair));
+				return new StorageReadResult(ReverseChain(inner.Data, allocator, pair), inner.RecoveredFromCrash);
 			}
 			finally
 			{
@@ -257,7 +266,7 @@ namespace Saesentsessis.Persistence.Storage
 
 			try
 			{
-				return new StorageReadResult(ReverseChain(read.Data, allocator, pair));
+				return new StorageReadResult(ReverseChain(read.Data, allocator, pair), read.RecoveredFromCrash);
 			}
 			finally
 			{
@@ -406,8 +415,9 @@ namespace Saesentsessis.Persistence.Storage
 			{
 				dst = pair.Alternate(dst, src.Length);
 				dst.Clear();
-				
-				transform.Apply(src, dst);
+
+				lock (_chainLock)
+					transform.Apply(src, dst);
 
 				if (src.Length > 0 && dst.WrittenLength == 0)
 					throw new InvalidOperationException(
@@ -428,7 +438,10 @@ namespace Saesentsessis.Persistence.Storage
 			{
 				dst = pair.Alternate(dst, src.Length);
 				dst.Clear();
-				_transforms[i].Reverse(src, dst);
+
+				lock (_chainLock)
+					_transforms[i].Reverse(src, dst);
+
 				src = dst.AsArray().AsReadOnlySpan();
 			}
 

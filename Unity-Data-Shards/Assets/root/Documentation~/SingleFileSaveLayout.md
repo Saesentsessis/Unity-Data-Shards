@@ -72,7 +72,7 @@ versions.
 | `RequiresFullSnapshot`                            | Always `true`: every shard is serialized on every save.                                                                                     |
 | `HeaderReservation(in SaveEnvelope, int)`         | The exact size of everything in front of the payload: envelope + 4 + 24 per blob + 4.                                                       |
 | `WriteAsync(slot, envelope, payload, ranges, ct)` | Fills the reserved head of `payload`, checksums the whole buffer and hands it to storage as is.                                             |
-| `ReadAsync(slot, allocator, ct)`                  | Reads the key, verifies the checksum, parses the envelope and the blob index. Throws `InvalidOperationException` when the slot has no save. |
+| `ReadAsync(slot, allocator, ct)`                  | Reads the key, verifies the checksum, parses the envelope and the blob index. Throws `SaveNotFoundException` when the slot has no save. |
 | `ExistsAsync(slot, ct)`                           | Whether the storage has the slot's key.                                                                                                     |
 | `DeleteAsync(slot, ct)`                           | Deletes the slot's key and its [versions](SlotVersions.md) (every `slot/<version>` key a listing finds; `slot/old` over a storage that can't list). |
 | `TryGetSlot(key, out slot)`                       | `ISlotKeyMapper`: every non-empty key is a slot of its own, except a version's `slot/<version>`, which belongs to `slot`. Used by [`SaveSlotBrowser`](SaveSlotBrowser.md). |

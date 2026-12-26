@@ -64,7 +64,7 @@ versions, so turning backups on later never strands a slot. A slot without `/` m
 |----------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------|
 | `SupportsVersions`                                       | Whether the layout implements `IVersionedSaveLayout`. The other members throw `NotSupportedException` when not.   |
 | `SaveAsync(slot, shards, new SaveOptions(keepPreviousAs: version), ct)` | Saves, keeping the previous save as `version` (replacing it). Returns whether there was one to keep. |
-| `LoadVersionAsync(slot, version, ct)`                    | Loads a version like `LoadAsync` loads the live save. `InvalidOperationException` when there is no such version.  |
+| `LoadVersionAsync(slot, version, ct)`                    | Loads a version like `LoadAsync` loads the live save. `SaveNotFoundException` when there is no such version. `TryLoadVersionAsync` returns a [`LoadResult`](SaveManager.md#loading-without-exceptions) instead of throwing.  |
 | `ListVersionsAsync(slot, destination, ct)`               | Appends a `SlotVersionInfo` per version (name, UTC time, size). Needs a storage that can list.                    |
 | `CopyToVersionAsync(slot, version, ct)`                  | Copies the live save to `version` without saving. False when the slot has no save.                                |
 | `CopyVersionAsync(slot, from, to, ct)`                   | Copies a version (or the live save, `from` null) to another, replacing it.                                        |

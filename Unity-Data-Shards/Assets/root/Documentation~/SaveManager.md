@@ -63,6 +63,8 @@ decide what it becomes on the medium (a file name, a PlayerPrefs key, a cloud fi
 | `SaveAsync(slot, shards, cancellation)`                                  | Serializes the shards that need writing and commits them to the slot. Clears the dirty flags of the shards it wrote, once the write succeeded.              |
 | `LoadAsync(slot, cancellation)`                                          | Reads the slot, migrates old blobs and returns the shards as an `IReadOnlyList<IDataShard>`, in the order they were saved. Every loaded shard starts clean. |
 | `LoadAsStoreAsync(slot, cancellation)`                                   | Extension: `LoadAsync` wrapped in a new [ShardStore](ShardStore.md).                                                                                        |
+| `TryLoadAsync(slot, cancellation)`, `TryLoadVersionAsync(slot, version, cancellation)` | `LoadAsync` / `LoadVersionAsync` for a load that may fail: returns a `LoadResult` with the shards or the reason instead of throwing. See [Loading without exceptions](#loading-without-exceptions). |
+| `TryLoadAsStoreAsync(slot, cancellation)`                                | Extension: `TryLoadAsync` whose `Shards` is a `ShardStore` when it loaded; get it with `result.Shards.AsShardStore()`.                                      |
 | `ExistsAsync(slot, cancellation)`                                        | Whether the slot holds a save.                                                                                                                              |
 | `DeleteAsync(slot, cancellation)`                                        | Deletes the slot and drops what the manager cached for it. Deleting a missing slot does nothing.                                                            |
 | `SaveAsync(slot, shards, SaveOptions, cancellation)`                      | `SaveAsync` with options: a [metadata file](SlotMetadata.md) for the save, and keeping the previous save as a [version](SlotVersions.md). Returns a `SaveResult` (`KeptPrevious`, `MetadataSaved`); nothing after the commit fails the save. |
@@ -78,7 +80,8 @@ the list itself when it already is one.
 
 Every member that takes a slot throws `ArgumentNullException` for a null or empty one, and `ArgumentException` for a
 name the layout can't store (`ISaveLayout.ValidateSlot`): a last segment, after a `/`, that is a
-[version name](SlotVersions.md#version-names), or for `MultiFileSaveLayout` a shard file's.
+[version name](SlotVersions.md#version-names), or for `MultiFileSaveLayout` a shard file's. For names players type,
+use [`SlotName`](SlotName.md).
 
 ### SaveManagerBuilder
 
@@ -169,14 +172,58 @@ whole anyway.
 | Null serializer or layout (constructor)                 | `ArgumentNullException`                                  |
 | Null or empty slot (every call)                         | `ArgumentNullException`                                  |
 | The manager was disposed (every call)                   | `ObjectDisposedException`                                |
-| The slot holds no save                                  | `InvalidOperationException` ("No save found for slot …") |
+| The slot holds no save                                  | `SaveNotFoundException` (an `InvalidOperationException`) |
 | Checksum mismatch, truncated data, a missing shard file | `SaveCorruptedException`, with a `Reason`                |
 | A stored type that can't be resolved                    | `InvalidOperationException`                              |
 | A stored type that doesn't implement `IDataShard`       | `SecurityException`                                      |
-| A blob newer than the class's `[ShardSchema]` version   | `InvalidOperationException`                              |
+| A blob newer than the class's `[ShardSchema]` version   | `SaveCorruptedException`, `UnsupportedVersion`           |
 | The token was cancelled                                 | `OperationCanceledException`                             |
 
-Use `ExistsAsync` first when a missing slot is normal (a first launch, say).
+### Loading without exceptions
+
+`TryLoadAsync` is the same load, returning a `LoadResult`. Its `Status` says how the load ended, so a missing slot on a
+first launch needs no `ExistsAsync` before it (one storage request less, which counts with a cloud storage):
+
+```csharp
+LoadResult result = await manager.TryLoadAsStoreAsync("slot-1");
+
+switch (result.Status)
+{
+    case LoadStatus.Loaded:
+        StartGame(result.Shards.AsShardStore());
+        break;
+    case LoadStatus.NotFound:
+        StartNewGame();
+        break;
+    case LoadStatus.Corrupted:
+        OfferBackups();                  // see Slot Versions
+        break;
+    case LoadStatus.UnsupportedVersion:
+        ShowUpdateTheGame();             // the save is fine: don't overwrite it
+        break;
+    default:
+        ShowError(result.Exception);     // don't overwrite it either
+        break;
+}
+```
+
+| `Status`                | What happened                                                                                                    |
+|-------------------------|------------------------------------------------------------------------------------------------------------------|
+| `NotFound`              | The slot, or the version, holds no save.                                                                         |
+| `Loaded`                | `Shards` holds the save.                                                                                         |
+| `Corrupted`             | The save is damaged, or it is encrypted and the key is wrong.                                                    |
+| `UnsupportedVersion`    | The save's format, or a shard's schema, is one this build doesn't read. Usually a newer version of the game wrote it. |
+| `StorageFailed`         | The storage couldn't be read (a file in use, no connection). The save may be fine; trying again may work.        |
+| `DeserializationFailed` | The save passed its checks, but a stored type is missing from this build, or the serializer or a migration threw. A newer build that added a shard class ends here too. |
+
+- `Exception` is what `LoadAsync` would have thrown (null when loaded); `ThrowIfFailed()` throws it.
+- `WasMigrated` is true when any shard went through a [migration](Migrations.md). The file keeps the old data until the
+  next save.
+- `RecoveredFromCrash` is true when a crash interrupted the last write and this is the save from before it, so the
+  player may have lost some progress. Only [`FileStorage`](FileStorage.md#crash-safe-writes) reports it, alone or under
+  a `TransformStorage`.
+- Wrong calls still throw: a refused slot name, a disposed manager, an operation on a slot in use (integrity checks),
+  a layout without versions. So does cancelling the token (`OperationCanceledException`).
 
 ## Threading
 

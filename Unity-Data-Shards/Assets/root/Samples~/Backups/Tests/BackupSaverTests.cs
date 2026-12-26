@@ -191,6 +191,32 @@ namespace Saesentsessis.Persistence.Samples.Backups.Tests
 		});
 
 		[UnityTest]
+		public IEnumerator LoadOrRestore_ASaveFromANewerBuild_ThrowsAndChangesNothing(
+			[ValueSource(nameof(Layouts))] string layout) => Run(async () =>
+		{
+			var storage = new InMemoryStorage();
+			using var manager = CreateManager(layout, storage);
+			var saver = new BackupSaver(manager, BackupPolicy.Default, new Clock(Start).Now);
+
+			await saver.SaveAsync(Slot, Shards(1));
+			await saver.SaveAsync(Slot, Shards(2));
+			storage.MakeNewer(Slot);
+			byte[] newer = storage.Bytes(Slot);
+
+			try
+			{
+				await saver.LoadOrRestoreAsync(Slot);
+				Assert.Fail("Expected SaveCorruptedException.");
+			}
+			catch (SaveCorruptedException exception)
+			{
+				Assert.AreEqual(SaveCorruptedExceptionReason.UnsupportedVersion, exception.Reason);
+			}
+
+			CollectionAssert.AreEqual(newer, storage.Bytes(Slot), "the newer save is still the live one");
+		});
+
+		[UnityTest]
 		public IEnumerator LoadOrRestore_PrefersOld_OverTheBackupTheLastSaveMade() => Run(async () =>
 		{
 			// A clock ahead of the real one, so backup names sort after old's real header time: by time
@@ -302,6 +328,16 @@ namespace Saesentsessis.Persistence.Samples.Backups.Tests
 		{
 			Assert.Throws<ArgumentOutOfRangeException>(() => new BackupPolicy(true, -1, TimeSpan.Zero, TimeSpan.Zero));
 			Assert.Throws<ArgumentOutOfRangeException>(() => new BackupPolicy(true, 1, TimeSpan.FromSeconds(-1), TimeSpan.Zero));
+		}
+
+		[Test]
+		public void Policy_FractionsOfASecond_RoundUpToWholeSeconds()
+		{
+			var policy = new BackupPolicy(true, 1, TimeSpan.FromMilliseconds(1500), TimeSpan.FromDays(400));
+
+			Assert.AreEqual(TimeSpan.FromSeconds(2), policy.FirstBackupAfter);
+			Assert.AreEqual(TimeSpan.FromDays(400), policy.BackupInterval);
+			Assert.Throws<ArgumentOutOfRangeException>(() => new BackupPolicy(true, 1, TimeSpan.MaxValue, TimeSpan.Zero));
 		}
 
 		#region Helpers
@@ -429,6 +465,15 @@ namespace Saesentsessis.Persistence.Samples.Backups.Tests
 			public bool Listable = true;
 
 			public void Damage(string key) => _data[key][_data[key].Length - 1] ^= 0xFF;
+
+			/// <summary>Raises the envelope's format version (at offset 8) past the one this build writes.</summary>
+			public void MakeNewer(string key)
+			{
+				_data[key][8]++;
+				EnvelopeCodec.PatchChecksum(_data[key]);
+			}
+
+			public byte[] Bytes(string key) => (byte[])_data[key].Clone();
 
 			public StorageReadTask TryReadAsync(string key, Allocator allocator, CancellationToken cancellation = default)
 			{

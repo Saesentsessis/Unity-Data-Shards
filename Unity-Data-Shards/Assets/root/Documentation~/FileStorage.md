@@ -34,6 +34,7 @@ using var manager = new SaveManager(new UnityJsonSerializer(), new SingleFileSav
   With [Single File](SingleFileSaveLayout.md), that buffer is the one the shards were serialized into.
 - **Reads don't block a thread.** A read goes through Unity's `AsyncReadManager` directly into the `NativeArray` it
   returns, and usually completes on a later frame. Only the small file-system checks before it run on a pool thread.
+  A [multi-file](MultiFileSaveLayout.md#one-trip-to-the-thread-pool) load reads all its files on one pool thread instead.
 - **It can list its keys** (`IListableStorage`), for a load-game screen; see [Listing](#listing).
 - **Disposing it** clears its cache of resolved paths. It holds no open files between operations.
 
@@ -55,7 +56,7 @@ using var manager = new SaveManager(new UnityJsonSerializer(), new SingleFileSav
   behind a scripting define.
 - **An empty or null key** throws `InvalidPathException`.
 - **Case follows the file system.** `Slot1` and `slot1` are one file on Windows and (by default) macOS, two files on
-  Linux and Android. Pick one spelling per slot.
+  Linux and Android. Pick one spelling per slot. For names players type, use [`SlotName`](SlotName.md).
 
 ### Crash-safe writes
 
@@ -68,6 +69,30 @@ A write never overwrites the live file in place:
 A crash at any step leaves a readable save: before step 2 the old file is untouched; between steps 2 and 3 the next
 read finds no live file, restores `<file>.bak` and loads the previous save. A stale `.bak` or `.tmp` from an earlier
 crash never blocks a later write. `ExistsAsync` counts a `.bak` as a save, and `DeleteAsync` removes all three files.
+
+A read that had to restore the `.bak` sets `StorageReadResult.RecoveredFromCrash`, and so does every later read of that
+key through the same `FileStorage` until the key is written, moved or deleted. `SaveManager.TryLoadAsync` passes it on
+([`LoadResult.RecoveredFromCrash`](SaveManager.md#loading-without-exceptions)), also when a load screen read the slot
+first. Give both the same storage: another instance, or the next session, finds an ordinary file.
+
+### Checking what was written
+
+With `verifyWrites: true` (off by default), every write and copy reads its `.tmp` file back and compares it byte for
+byte before step 2. If anything differs, the operation throws `IOException`, the save is reported as failed, and the
+old save is still the live one:
+
+```csharp
+var storage = new FileStorage(verifyWrites: true);
+```
+
+It costs one more read of every file written and, until the operation returns, native memory of the file's size; a copy
+costs twice both. An [immediate save](SaveManager.md#saving-immediately) spends that time on the main thread.
+
+> [!NOTE]
+> The system may answer that read from its cache, so the check finds a write that went wrong on its way to the disk (a
+> driver, an antivirus or a sync tool that changed or cut the file), not a disk that fails. Damage that happens later is
+> found when the save is loaded: its checksum covers every byte. [Kept versions](SlotVersions.md) are what a game can
+> then go back to.
 
 ### Allocations
 
@@ -185,8 +210,9 @@ session.
 | `rootDirectory` | The folder saves go in. Resolved to a full path once, in the constructor. A relative path resolves against the process's working directory, which differs between the Editor and players: use an absolute one.                                                                               | `Application.persistentDataPath` (null or empty) |
 | `fileExtension` | Appended to every key after a dot. A leading dot is ignored (`".dat"` and `"dat"` are the same). Empty, whitespace, a backslash, a character the platform forbids in file names, or an extension ending in `.tmp` or `.bak` (any case) throws `InvalidPathException`: the extension is what keeps saves apart from their `.tmp` and `.bak` files. | `save` (null)                                    |
 | `deleteLeftoversWhenListing` | Every listing also deletes [leftovers](#leftovers). Needs `ENABLE_PERSISTENCE_SAFE_CONCURRENCY` (`NotSupportedException` otherwise). | `false` |
+| `verifyWrites` | Every write and copy is [read back and compared](#checking-what-was-written) before it replaces the save there. | `false` |
 
-`FileStorageDescriptor` has the same three fields for the Inspector: an empty root means `persistentDataPath`, and the
+`FileStorageDescriptor` has the same four fields for the Inspector: an empty root means `persistentDataPath`, and the
 extension defaults to `save` (see [Descriptors](Descriptors.md)).
 
 ## Scripting
@@ -202,6 +228,7 @@ extension defaults to `save` (see [Descriptors](Descriptors.md)).
 | `WriteKeepingPreviousAsync(key, data, previousKey, ct)` | `IMovableStorage`: the crash-safe write, renaming the previous file to `previousKey`. Returns whether there was one.                                  |
 | `DeleteLeftoversAsync(ct)`         | `ICleanableStorage`: deletes the `.tmp` files and stale `.bak` files crashes left; returns how many (see [Leftovers](#leftovers)). |
 | `TryRead`, `Write`, `WriteKeepingPrevious`, `Move`, `Delete`, `Populate` | `ISynchronousStorage`: the same operations on the calling thread, for [immediate saves](SaveManager.md#saving-immediately). Not on WebGL (`SupportsSynchronous` is false there). A file whose lock stays held for 100 ms throws `StorageBusyException`. |
+| `CanRunOffMainThread`              | `ISynchronousStorage`: true except on WebGL, so a multi-file save or load does all its files in one trip to the thread pool.                                                |
 | `PopulateAsync(destination, ct)`   | `IListableStorage`: appends one `StorageKeyInfo` (key, size, last write time) per save file under the root and returns how many it added. Doesn't clear `destination`.       |
 | `Dispose()`                        | Clears the path cache. The process-wide file locks stay, since other storages may share them.                                                                                |
 

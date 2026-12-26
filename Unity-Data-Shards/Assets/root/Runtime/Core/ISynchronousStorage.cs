@@ -27,6 +27,13 @@ namespace Saesentsessis.Persistence.Core
 		bool SupportsSynchronous { get; }
 
 		/// <summary>
+		/// Whether the members below may be called from a thread-pool thread, also while operations on other keys run
+		/// elsewhere. A layout that reads or writes many keys then does all of them in one trip to the thread pool;
+		/// otherwise it awaits them one by one, and in a game each one ends a frame or more later. False by default.
+		/// </summary>
+		bool CanRunOffMainThread => false;
+
+		/// <summary>
 		/// Reads the value at <paramref name="key"/> into a new buffer the caller disposes; not found when missing.
 		/// </summary>
 		StorageReadResult TryRead(string key, Allocator allocator);

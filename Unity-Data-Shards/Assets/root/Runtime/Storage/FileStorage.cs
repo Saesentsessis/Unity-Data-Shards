@@ -1,7 +1,5 @@
 using System;
-#if ENABLE_PERSISTENCE_SAFE_CONCURRENCY
 using System.Collections.Concurrent;
-#endif
 using System.Collections.Generic;
 using System.IO;
 using System.Threading;
@@ -60,11 +58,12 @@ namespace Saesentsessis.Persistence.Storage
 		// steady-state path allocation-free. Keys don't all live forever: MultiFileSaveLayout writes every
 		// rewritten shard under a new key and deletes the old one, so a delete (and a move's source) drops
 		// its entry, or the cache would grow by a few strings per rewritten shard for the process's life.
-#if ENABLE_PERSISTENCE_SAFE_CONCURRENCY
+		// Concurrent under every define: the synchronous members run on the thread pool too (CanRunOffMainThread).
 		private readonly ConcurrentDictionary<string, FilePaths> _pathCache = new();
-#else
-		private readonly Dictionary<string, FilePaths> _pathCache = new();
-#endif
+
+		// Keys whose .bak a read put back, until the key changes: the first read after a crash is often a load
+		// screen's, and the load after it must still learn that the last save was lost. Almost always empty.
+		private readonly ConcurrentDictionary<string, byte> _recovered = new();
 
 		// The listing's name suffixes, built once: "<.extension>", "<.extension>.bak" and "<.extension>.tmp", and the
 		// search patterns of the last two, so a clean-up's walk only returns the files it may delete.
@@ -89,19 +88,26 @@ namespace Saesentsessis.Persistence.Storage
 		/// Every listing (<see cref="PopulateAsync"/>, also the ones layouts take for their own clean-up) deletes
 		/// the leftovers it walks past, as <see cref="DeleteLeftoversAsync"/> does.
 		/// </param>
+		/// <param name="verifyWrites">
+		/// Every write and copy reads its <c>.tmp</c> file back and compares it before it replaces the save there. A
+		/// file that differs fails the operation with an <see cref="IOException"/>, and the old save stays. Costs one
+		/// more read of the file and native memory of its size meanwhile (twice both for a copy). The system may answer
+		/// that read from its cache, so it finds a write that went wrong on its way to the disk, not a failing disk.
+		/// </param>
 		/// <exception cref="NotSupportedException">
 		/// <paramref name="deleteLeftoversWhenListing"/> without <c>ENABLE_PERSISTENCE_SAFE_CONCURRENCY</c>: only
 		/// the per-file locks it defines tell a leftover from a file a save is writing at that moment.
 		/// </exception>
 		public FileStorage(string rootDirectory = null, string fileExtension = null,
-			bool deleteLeftoversWhenListing = false)
-			: this(rootDirectory, fileExtension, PlatformFileOperations.Instance, deleteLeftoversWhenListing)
+			bool deleteLeftoversWhenListing = false, bool verifyWrites = false)
+			: this(rootDirectory, fileExtension, PlatformFileOperations.Instance, deleteLeftoversWhenListing,
+				verifyWrites)
 		{
 		}
 
 		/// <summary>Tests pass their own <paramref name="files"/> to fail each step of a write or a delete.</summary>
 		internal FileStorage(string rootDirectory, string fileExtension, IFileOperations files,
-			bool deleteLeftoversWhenListing = false)
+			bool deleteLeftoversWhenListing = false, bool verifyWrites = false)
 		{
 			// Checked on the define, not on whether the gates exist: the Editor always has them, and a flag
 			// that worked there would only fail in the player.
@@ -114,7 +120,10 @@ namespace Saesentsessis.Persistence.Storage
 					"saves instead.");
 #endif
 
-			_files = files ?? throw new ArgumentNullException(nameof(files));
+			if (files == null)
+				throw new ArgumentNullException(nameof(files));
+
+			_files = verifyWrites ? new VerifyingFileOperations(files) : files;
 			_deleteLeftoversWhenListing = deleteLeftoversWhenListing;
 			_fileExtension = ValidateExtension(fileExtension);
 			_suffix = "." + _fileExtension;
@@ -148,6 +157,10 @@ namespace Saesentsessis.Persistence.Storage
 #else
 			=> true;
 #endif
+
+		/// <inheritdoc />
+		/// <remarks>Wherever <see cref="SupportsSynchronous"/>: files belong to no thread.</remarks>
+		public bool CanRunOffMainThread => SupportsSynchronous;
 
 		/// <summary>
 		/// Normalises the file extension, rejecting the values that would make a key's path depend
@@ -220,8 +233,11 @@ namespace Saesentsessis.Persistence.Storage
 			try
 			{
 				// .bak restore + stat touch the filesystem — keep them off the caller thread.
-				long length = await PersistenceTask.RunOnThreadPool(static state => PrepareRead(state.files, state.paths),
-					(files: _files, paths), cancellation);
+				(long length, bool restored) = await PersistenceTask.RunOnThreadPool(
+					static state => PrepareRead(state.files, state.paths), (files: _files, paths), cancellation);
+
+				if (restored)
+					_recovered[key] = 0;
 
 				if (length <= 0)
 					return StorageReadResult.NotFound;
@@ -259,7 +275,7 @@ namespace Saesentsessis.Persistence.Storage
 				}
 
 				if (status == ReadStatus.Complete && !cancellation.IsCancellationRequested)
-					return new StorageReadResult(result);
+					return new StorageReadResult(result, _recovered.ContainsKey(key));
 
 				result.Dispose();
 				cancellation.ThrowIfCancellationRequested();
@@ -280,6 +296,7 @@ namespace Saesentsessis.Persistence.Storage
 			return WriteWebGLAsync(key, data, cancellation);
 #else
 			FilePaths paths = ResolvePaths(key);
+			_recovered.Remove(key);
 
 			// Zero-copy by contract: the caller guarantees `data` stays valid until this
 			// task completes (see IStorage.WriteAsync remarks), so only the pointer and
@@ -315,6 +332,7 @@ namespace Saesentsessis.Persistence.Storage
 			cancellation.ThrowIfCancellationRequested();
 
 			FilePaths paths = ResolvePaths(key);
+			_recovered.Remove(key);
 
 			// Single-threaded platform: the write is a memcpy into MEMFS rather than a disk seek. Entered
 			// without blocking: a read of another file on the same gate stripe may hold it across an await,
@@ -376,7 +394,7 @@ namespace Saesentsessis.Persistence.Storage
 			return DeleteWebGLAsync(key, cancellation);
 #else
 			FilePaths paths = ResolvePaths(key);
-			_pathCache.Remove(key);
+			Forget(key);
 
 			// Takes the same lock as the write: deleting a slot while its tmp/bak dance is mid-flight
 			// is the nastier half of the race, since the delete can remove the .bak the writer is
@@ -410,7 +428,7 @@ namespace Saesentsessis.Persistence.Storage
 			cancellation.ThrowIfCancellationRequested();
 
 			FilePaths paths = ResolvePaths(key);
-			_pathCache.Remove(key);
+			Forget(key);
 
 			// Without blocking, as in WriteWebGLAsync.
 			StorageGateHold gate = StorageGate.Get(paths.Live);
@@ -459,7 +477,10 @@ namespace Saesentsessis.Persistence.Storage
 
 			try
 			{
-				long length = PrepareRead(_files, paths);
+				(long length, bool restored) = PrepareRead(_files, paths);
+
+				if (restored)
+					_recovered[key] = 0;
 
 				if (length <= 0)
 					return StorageReadResult.NotFound;
@@ -479,7 +500,7 @@ namespace Saesentsessis.Persistence.Storage
 					throw;
 				}
 
-				return new StorageReadResult(result);
+				return new StorageReadResult(result, _recovered.ContainsKey(key));
 			}
 			finally
 			{
@@ -493,6 +514,7 @@ namespace Saesentsessis.Persistence.Storage
 		{
 			ThrowIfSynchronousUnsupported();
 			FilePaths paths = ResolvePaths(key);
+			_recovered.Remove(key);
 			StorageGateHold gate = EnterOrThrowBusy(paths.Live);
 
 			try
@@ -508,8 +530,14 @@ namespace Saesentsessis.Persistence.Storage
 		/// <inheritdoc />
 		/// <remarks>The steps of <see cref="WriteKeepingPreviousAsync"/>, on the calling thread.</remarks>
 		public unsafe bool WriteKeepingPrevious(string key, NativeArray<byte> data, string previousKey)
-			=> RunOnPair(key, previousKey, new PendingWrite((IntPtr)data.GetUnsafeReadOnlyPtr(), data.Length),
+		{
+			bool kept = RunOnPair(key, previousKey,
+				new PendingWrite((IntPtr)data.GetUnsafeReadOnlyPtr(), data.Length),
 				static (files, paths, previous, write) => WriteKeepingSync(files, paths, write.Pointer, write.Length, previous));
+
+			_recovered.Remove(key);
+			return kept;
+		}
 
 		/// <inheritdoc />
 		public bool Move(string source, string destination)
@@ -517,7 +545,7 @@ namespace Saesentsessis.Persistence.Storage
 			bool moved = RunOnPair(source, destination, default,
 				static (files, from, to, _) => MoveSync(files, from, to));
 
-			_pathCache.Remove(source);
+			Forget(source);
 			return moved;
 		}
 
@@ -526,7 +554,7 @@ namespace Saesentsessis.Persistence.Storage
 		{
 			ThrowIfSynchronousUnsupported();
 			FilePaths paths = ResolvePaths(key);
-			_pathCache.Remove(key);
+			Forget(key);
 			StorageGateHold gate = EnterOrThrowBusy(paths.Live);
 
 			try
@@ -557,6 +585,7 @@ namespace Saesentsessis.Persistence.Storage
 			FilePaths first = ResolvePaths(firstKey);
 			FilePaths second = ResolvePaths(secondKey);
 			ThrowIfSameFile(first, second, firstKey, secondKey);
+			_recovered.Remove(secondKey);
 
 			if (StorageGate.TryEnterPair(first.Live, second.Live, BusyTimeoutMilliseconds,
 					out StorageGatePair gates) == false)
@@ -616,7 +645,7 @@ namespace Saesentsessis.Persistence.Storage
 				static (files, from, to, _) => MoveSync(files, from, to), cancellation);
 
 			// The paths were resolved before RunOnPairAsync returned; the source key is about to stop existing.
-			_pathCache.Remove(source);
+			Forget(source);
 			return moved;
 		}
 
@@ -646,9 +675,15 @@ namespace Saesentsessis.Persistence.Storage
 		/// </remarks>
 		public unsafe BoolTask WriteKeepingPreviousAsync(string key, NativeArray<byte> data, string previousKey,
 			CancellationToken cancellation = default)
-			=> RunOnPairAsync(key, previousKey, new PendingWrite((IntPtr)data.GetUnsafeReadOnlyPtr(), data.Length),
+		{
+			BoolTask kept = RunOnPairAsync(key, previousKey,
+				new PendingWrite((IntPtr)data.GetUnsafeReadOnlyPtr(), data.Length),
 				static (files, paths, previous, write) => WriteKeepingSync(files, paths, write.Pointer, write.Length, previous),
 				cancellation);
+
+			_recovered.Remove(key);
+			return kept;
+		}
 
 		/// <summary>
 		/// Runs <paramref name="operation"/> with both paths' gates held, off the caller thread (inline on
@@ -660,6 +695,7 @@ namespace Saesentsessis.Persistence.Storage
 			FilePaths first = ResolvePaths(firstKey);
 			FilePaths second = ResolvePaths(secondKey);
 			ThrowIfSameFile(first, second, firstKey, secondKey);
+			_recovered.Remove(secondKey);
 
 #if UNITY_WEBGL && !UNITY_EDITOR
 			return RunOnPairWebGLAsync(first, second, write, operation, cancellation);
@@ -727,7 +763,10 @@ namespace Saesentsessis.Persistence.Storage
 			return status;
 		}
 
-		/// <summary>Restores a .bak if the main file is missing; returns the byte length, or -1 if no data.</summary>
+		/// <summary>
+		/// Restores a .bak if the main file is missing, and returns whether it did with the byte length, or -1 if
+		/// no data.
+		/// </summary>
 		/// <remarks>
 		/// This is a <b>mutation</b> despite living on the read path — it renames the backup over the
 		/// live name — so it must not race the write dance, which moves the live file to .bak and
@@ -735,12 +774,14 @@ namespace Saesentsessis.Persistence.Storage
 		/// here: <see cref="SemaphoreSlim"/> is not reentrant, so acquiring at both levels would
 		/// deadlock. Never call this without the gate held for <paramref name="path"/>.
 		/// </remarks>
-		private static long PrepareRead(IFileOperations files, in FilePaths paths)
+		private static (long Length, bool Restored) PrepareRead(IFileOperations files, in FilePaths paths)
 		{
-			if (files.FileExists(paths.Live) == false && files.FileExists(paths.Bak))
+			bool restore = files.FileExists(paths.Live) == false && files.FileExists(paths.Bak);
+
+			if (restore)
 				files.Move(paths.Bak, paths.Live);
 
-			return files.FileLength(paths.Live);
+			return (files.FileLength(paths.Live), restore);
 		}
 
 		// Unsafe code is not allowed inside async methods; the read is issued here and
@@ -1148,6 +1189,13 @@ namespace Saesentsessis.Persistence.Storage
 
 		#endregion
 
+		/// <summary>Drops what is remembered of a key whose file is about to go.</summary>
+		private void Forget(string key)
+		{
+			_pathCache.Remove(key);
+			_recovered.Remove(key);
+		}
+
 		private FilePaths ResolvePaths(string key)
 		{
 			// Dictionary throws System.ArgumentNullException on null/empty string.
@@ -1290,6 +1338,7 @@ namespace Saesentsessis.Persistence.Storage
 		public void Dispose()
 		{
 			_pathCache.Clear();
+			_recovered.Clear();
 		}
 	}
 }

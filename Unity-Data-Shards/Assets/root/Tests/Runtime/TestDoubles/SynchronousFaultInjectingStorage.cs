@@ -26,6 +26,8 @@ namespace Saesentsessis.Persistence.Tests
 
 		public bool SupportsSynchronous => _synchronous.SupportsSynchronous;
 
+		public bool CanRunOffMainThread => _synchronous.CanRunOffMainThread;
+
 		public StorageReadResult TryRead(string key, Allocator allocator)
 		{
 			int index = Start(OperationKind.Read, key, -1, out _);

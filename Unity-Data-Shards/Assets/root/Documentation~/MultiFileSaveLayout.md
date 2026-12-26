@@ -112,6 +112,16 @@ with Cloud Save**, and keep `MultiFileSaveLayout` for `FileStorage` and other lo
 A [`TransformStorage`](TransformStorage.md) under this layout runs its transforms once per key: a save that writes N
 shard files compresses or encrypts N + 1 times.
 
+### One trip to the thread pool
+
+Over `FileStorage`, alone or under a `TransformStorage`, a save writes all of its files in one trip to a thread-pool
+thread, and a load's reads and a clean-up's deletes do the same. Any other storage is awaited file by file. In a game
+each of those waits ends in a later frame, so a save of N changed shards then takes at least N frames. A
+[custom storage](CustomStorages.md#saving-immediately-isynchronousstorage) opts in with
+`ISynchronousStorage.CanRunOffMainThread`. On WebGL, which has no threads, files are always awaited one by one.
+
+Cancelling a save is noticed between files: the file being written is finished, and the previous save stays.
+
 ### Kept versions
 
 The layout keeps [versions](SlotVersions.md) of a slot as envelopes under `slot/<version>` that **share the shard
@@ -137,7 +147,7 @@ and every shard file only a version still names, counts against the 200-file cap
 | `RequiresFullSnapshot`                            | Always `false`: only dirty shards and shards without a file are serialized.                                                                                             |
 | `BlobReservation`                                 | 8: the bytes reserved in front of every shard for its file's hash.                                                                                                      |
 | `WriteAsync(slot, envelope, payload, ranges, ct)` | Writes one file per blob in `ranges` under the shard's next generation, then the envelope (filling in each record's `Generation`), then deletes the replaced generations and the files of shards that left the slot. The first save of a slot per layout also sweeps stray files through a listing. |
-| `ReadAsync(slot, allocator, ct)`                  | Reads the envelope and every shard file it lists, checks each hash and joins the shards into one payload. Throws `InvalidOperationException` when the slot has no save. |
+| `ReadAsync(slot, allocator, ct)`                  | Reads the envelope and every shard file it lists, checks each hash and joins the shards into one payload. Throws `SaveNotFoundException` when the slot has no save. |
 | `ExistsAsync(slot, ct)`                           | Whether the storage has the slot's envelope key.                                                                                                                        |
 | `DeleteAsync(slot, ct)`                           | Deletes the envelope first, then the slot's versions and shard files. With a storage that can list its keys (every shipped one), it deletes every shard key and version of the slot, of any generation, so files a corrupted or missing envelope can't name go too; otherwise it deletes the files the envelope, `old` and the versions this instance knows name. |
 | `GetPersistedIds(slot)`                           | `IIncrementalSaveLayout`: the shard ids this instance knows to have a file, in envelope order. Empty for a slot it hasn't loaded or saved.                              |

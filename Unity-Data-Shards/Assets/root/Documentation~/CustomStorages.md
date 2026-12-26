@@ -18,7 +18,8 @@ never sees shards, envelopes or slots as such.
 - **Values** are `NativeArray<byte>`, so the bytes can go from the serializer's buffer to the medium without a copy.
 - **Threading.** `SaveManager` calls layouts and storages on the main thread when you call it from there, so a
   storage may use main-thread-only Unity APIs. There is one operation per slot at a time, but different slots can
-  run at once, so a storage can get overlapping calls for different keys.
+  run at once, so a storage can get overlapping calls for different keys. Only a storage that says it can
+  (`ISynchronousStorage.CanRunOffMainThread`) is called from the thread pool.
 - **Ownership.** The layout owns its storage and disposes it; a `TransformStorage` owns the storage it wraps.
   `Dispose()` releases what this instance holds and nothing shared with other instances.
 
@@ -35,6 +36,8 @@ never sees shards, envelopes or slots as such.
 `StorageReadResult` rules:
 
 - **The caller owns `Data` when it is found** and disposes it. Allocate it with the `allocator` you are given.
+- **`RecoveredFromCrash`** (optional, second constructor argument): set it when a crash interrupted the key's last write
+  and this is the value from before it. A storage that wraps another one passes it on.
 - **`Found` is `Data.IsCreated`**, so it can't disagree with the buffer. `StorageReadResult.NotFound` is `default`.
 - **Return not found for an empty stored value**, as the shipped storages do, rather than an empty array.
 - `Dispose()` on a result is safe whether or not it was found.
@@ -164,6 +167,12 @@ members. A member that would wait for an operation that may need the calling thr
 `StorageBusyException` instead; `StorageKeyOperations.AsSynchronous(storage)` tells a decorator whether its inner
 storage has them.
 
+Return true from `CanRunOffMainThread` (false unless you implement it) when those members can also be called from a
+thread-pool thread while operations on other keys run elsewhere: no main-thread Unity APIs, and any table of yours
+that they touch is thread-safe. [`MultiFileSaveLayout`](MultiFileSaveLayout.md#one-trip-to-the-thread-pool) then does all
+files of a save or a load in one trip to the thread pool instead of awaiting them one by one, which in a game costs
+a frame or more per file. There, a `StorageBusyException` makes it try again rather than fail.
+
 ## Writing an IStorageTransform
 
 A transform is a reversible step in a [`TransformStorage`](TransformStorage.md) chain: `Apply` on write, `Reverse` on
@@ -199,7 +208,8 @@ public sealed class InvertTransform : IStorageTransform
   the chain, and `TransformStorage` throws rather than lose the save. A pass-through has to copy.
 - **Append to the writer.** Don't assume it starts empty; write through `GetSpan` / `Advance`.
 - **No state between calls.** Scratch buffers kept for reuse are fine, as long as nothing from one call affects the
-  next. One instance runs one call at a time, so it doesn't need to be thread-safe.
+  next. One instance runs one call at a time, so it doesn't need to be thread-safe. A call may come from a
+  thread-pool thread, so don't use Unity APIs that need the main thread.
 - **The input can be any key's bytes**, a whole save or one shard file. Don't parse it as a save.
 - **`Reverse` reads untrusted bytes.** Report damage as `SaveCorruptedException`, not as whatever a library throws,
   and never size a buffer from a number in the data without checking it. A compression transform should check its

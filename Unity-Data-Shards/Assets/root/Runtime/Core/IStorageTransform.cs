@@ -19,7 +19,8 @@ namespace Saesentsessis.Persistence.Core
 	/// deterministic — an encrypting transform is expected to emit a fresh random IV per call, so the
 	/// same input legitimately produces different output each time. Implementations carry no state
 	/// <i>between</i> calls, but may hold scratch buffers for the duration of one — which is why
-	/// they need not be thread-safe.
+	/// they need not be thread-safe. A call may come from a thread-pool thread, though: no Unity API
+	/// that needs the main thread.
 	/// </para>
 	/// <para>
 	/// <b>An instance belongs to exactly one <c>TransformStorage</c>, which disposes it.</b> Sharing

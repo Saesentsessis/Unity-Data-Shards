@@ -31,6 +31,12 @@ namespace Saesentsessis.Persistence.Tests
 		public bool Synchronous = true;
 
 		/// <summary>
+		/// True lets a layout use the synchronous members on the thread pool. One operation at a time then: the
+		/// tables here are plain ones.
+		/// </summary>
+		public bool OffMainThread;
+
+		/// <summary>
 		/// False makes listing throw <see cref="NotSupportedException"/>, as PlayerPrefs does on some platforms.
 		/// </summary>
 		public bool Listable = true;
@@ -45,6 +51,8 @@ namespace Saesentsessis.Persistence.Tests
 		public bool Disposed;
 
 		public bool SupportsSynchronous => Synchronous;
+
+		public bool CanRunOffMainThread => OffMainThread;
 
 		public StorageReadTask TryReadAsync(string key, Allocator allocator, CancellationToken cancellation = default)
 			=> PersistenceTask.FromResult(TryRead(key, allocator));

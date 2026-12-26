@@ -8,8 +8,50 @@ specific allocation site, so a change that invalidates a number should be visibl
 them as an upper bound on what the pipeline *asks for*, not as a measurement of what an allocator
 or the OS actually commits.
 
+Since 0.8.0 the user-facing figures are **measured** (`SavePipelineBenchmark`; the package's `Documentation~/Performance.md`).
+This document keeps the derivation: which allocation causes a cost, and what the floor is.
+
 A section is added per release. Within a section, the axis tables explain *where* the cost comes
 from and the matrix combines them; the matrix is the sum of its axes and nothing else.
+
+---
+
+## [0.8.0]
+
+Measured, not derived: 100 shards of 1 KB, every shard changed, `Task` backend, IL2CPP Windows player (i5-11400F, NVMe).
+"Binary" is the benchmark's own serializer, which allocates nothing, so its rows are the pipeline alone. The matrix in
+0.6.0 lumps native and managed memory together; here they are apart. The full tables are in
+`Documentation~/Performance.md`.
+
+### What the measurement corrected
+
+| 0.6.0 said | Measured | Why |
+|---|---|---|
+| The arena is `P` | up to twice the save (1,036 KB saved, 2,112 KB held) | `NativeList` rounds its capacity up to a power of two. Fixed: a `NativeArray` of the asked size, sized to the previous save + 1/16 |
+| Newtonsoft has no intermediate, so it ties for cheapest | 173 KB of garbage per save | a character buffer per `JsonTextWriter`, now pooled (163 KB); the rest is Newtonsoft's own work per value |
+| Multi-file's cost is its arena | about 3 KB of garbage per file written | the shard's key and its three path strings, new for every generation |
+| (not covered) | ~200 frames to save and 305 to load 100 shards at 60 FPS | one await per file, each resumed a frame later. Fixed: one trip to the thread pool (9-11 and 2-3 frames) |
+
+### Now
+
+| Serializer  | Layout | Storage     | Garbage | Native | Stored |
+|-------------|--------|-------------|---------|--------|--------|
+| Binary      | Single | File        | 2.6 KB  | 96 KB  | 89 KB  |
+| Newtonsoft  | Single | File        | 163 KB  | 112 KB | 104 KB |
+| `UnityJson` | Single | File        | 201 KB  | 120 KB | 103 KB |
+| Binary      | Multi  | File        | 292 KB  | 95 KB  | 88 KB  |
+| Newtonsoft  | Multi  | File        | 452 KB  | 111 KB | 102 KB |
+| `UnityJson` | Multi  | File        | 490 KB  | 116 KB | 101 KB |
+| Binary      | Single | PlayerPrefs | 240 KB  | 96 KB  | 89 KB  |
+| Newtonsoft  | Single | PlayerPrefs | 439 KB  | 112 KB | 104 KB |
+| `UnityJson` | Single | PlayerPrefs | 475 KB  | 120 KB | 103 KB |
+| Binary      | Multi  | PlayerPrefs | 282 KB  | 95 KB  | 88 KB  |
+| Newtonsoft  | Multi  | PlayerPrefs | 482 KB  | 111 KB | 102 KB |
+| `UnityJson` | Multi  | PlayerPrefs | 517 KB  | 116 KB | 101 KB |
+
+**Single-file with a serializer that allocates nothing stays at its floor**: a buffer 8% over the save and 2.6 KB of
+task and closure objects. `UnityJson`'s 2P string shows as measured garbage (198 KB for a 98 KB payload), and PlayerPrefs'
+base64 as 2.7 times the save. Multi-file's arena is still the outstanding work.
 
 ---
 

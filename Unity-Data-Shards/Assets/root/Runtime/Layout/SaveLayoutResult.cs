@@ -1,6 +1,7 @@
 using System;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using Saesentsessis.Persistence.Core;
 using Unity.Collections;
 
 namespace Saesentsessis.Persistence.Layout
@@ -32,6 +33,7 @@ namespace Saesentsessis.Persistence.Layout
 			Envelope = envelope;
 			Payload = payload;
 			Ranges = ranges;
+			RecoveredFromCrash = false;
 			_owner = default;
 		}
 
@@ -54,8 +56,15 @@ namespace Saesentsessis.Persistence.Layout
 			Envelope = envelope;
 			Payload = buffer.GetSubArray(payloadOffset, payloadLength);
 			Ranges = ranges;
+			RecoveredFromCrash = false;
 			_owner = buffer;
 		}
+
+		/// <summary>
+		/// <see cref="StorageReadResult.RecoveredFromCrash"/> of the read that decides which save this is (the
+		/// envelope's). A layout sets it so <see cref="LoadResult.RecoveredFromCrash"/> can report it.
+		/// </summary>
+		public bool RecoveredFromCrash { get; set; }
 
 		/// <summary>The buffer <see cref="Payload"/> views, or default when it owns its memory. Test-only.</summary>
 		internal NativeArray<byte> Owner => _owner;

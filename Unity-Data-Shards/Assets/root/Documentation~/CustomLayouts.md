@@ -66,7 +66,8 @@ caller owns and disposes it. When the payload already sits inside a buffer you r
 `buffer`, nothing is copied, and `Dispose` releases the whole buffer. A range outside `buffer` throws
 `ArgumentOutOfRangeException` in every build (the buffer stays yours then). `ranges[i]` must belong to `envelope.Records[i]` (the ids are compared, and a mismatch
 throws `SaveCorruptedException` with `CorruptedLayout`), and offsets count from the start of the returned payload. The
-shipped layouts throw `InvalidOperationException` when the slot has no save.
+shipped layouts throw `SaveNotFoundException` when the slot has no save; throw it too, or `SaveManager.TryLoadAsync`
+reports `StorageFailed` instead of `NotFound`. Copy `RecoveredFromCrash` from the read of the envelope to the result.
 
 **Treat stored data as untrusted.** Verify checksums before parsing, check every length and offset against the bytes
 you actually have, and throw `SaveCorruptedException` with a reason when something is off. Never index past the data.

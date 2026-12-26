@@ -23,7 +23,22 @@ namespace Saesentsessis.Persistence.Core
 		public StorageReadResult(NativeArray<byte> data)
 		{
 			Data = data;
+			RecoveredFromCrash = false;
 		}
+
+		/// <param name="data">The key's bytes; the caller of the read disposes them.</param>
+		/// <param name="recoveredFromCrash">See <see cref="RecoveredFromCrash"/>.</param>
+		public StorageReadResult(NativeArray<byte> data, bool recoveredFromCrash)
+		{
+			Data = data;
+			RecoveredFromCrash = recoveredFromCrash;
+		}
+
+		/// <summary>
+		/// Whether a crash interrupted the key's last write and this is the value from before it. Only a storage that
+		/// can tell sets it (<c>FileStorage</c>); a storage that wraps another one passes it on.
+		/// </summary>
+		public readonly bool RecoveredFromCrash { get; }
 
 		public static StorageReadResult NotFound => default;
 

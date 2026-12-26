@@ -257,7 +257,7 @@ namespace Saesentsessis.Persistence.Tests
 
 			var threw = false;
 			try { (await storage.TryReadAsync(key, Allocator.Persistent)).Dispose(); }
-			catch (InvalidOperationException) { threw = true; }
+			catch (SaveCorruptedException) { threw = true; }
 
 			Assert.IsTrue(threw, "A value that cannot be decoded must not come back as bytes.");
 		});

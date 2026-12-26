@@ -37,6 +37,9 @@ namespace Saesentsessis.Persistence.Tests
 		private const string Slot = "crash";
 		private const string Missing = "(no save)";
 
+		/// <summary>Multi-file over a storage it may use on the thread pool: all files in one trip.</summary>
+		private const string Background = "multi-file in the background";
+
 		private static readonly Guid First = new("2c7d1b5f-1111-4c37-9a51-3e8b2f7d0001");
 		private static readonly Guid Second = new("2c7d1b5f-2222-4c37-9a51-3e8b2f7d0002");
 		private static readonly Guid Third = new("2c7d1b5f-3333-4c37-9a51-3e8b2f7d0003");
@@ -48,7 +51,7 @@ namespace Saesentsessis.Persistence.Tests
 		/// <summary>The save being written: two shards changed, one dropped, one added.</summary>
 		private static readonly (Guid Id, int Value)[] Next = { (First, 11), (Second, 21), (Fourth, 40) };
 
-		public static IEnumerable<string> Layouts() => new[] { "single-file", "multi-file" };
+		public static IEnumerable<string> Layouts() => new[] { "single-file", "multi-file", Background };
 
 		[UnityTest]
 		public IEnumerator SaveCrash_AtEveryStep_LeavesThePreviousOrTheNewSave([ValueSource(nameof(Layouts))] string layout)
@@ -156,9 +159,9 @@ namespace Saesentsessis.Persistence.Tests
 
 		private static SaveManager CreateManager(string layout, IStorage storage)
 		{
-			ISaveLayout saveLayout = layout == "multi-file"
-				? new MultiFileSaveLayout(storage)
-				: new SingleFileSaveLayout(storage);
+			ISaveLayout saveLayout = layout == "single-file"
+				? new SingleFileSaveLayout(storage)
+				: new MultiFileSaveLayout(storage);
 			return new SaveManager(new UnityJsonSerializer(), saveLayout);
 		}
 
@@ -170,15 +173,20 @@ namespace Saesentsessis.Persistence.Tests
 
 		private static async StorageTask BaselineAsync(string layout)
 		{
-			var storage = new MemoryStorage();
-			using var manager = CreateManager(layout, new FaultInjectingStorage(storage, ownsInner: false));
+			var storage = new MemoryStorage { OffMainThread = layout == Background };
+			using var manager = CreateManager(layout, Faulty(storage, ownsInner: false));
 			await manager.SaveAsync(Slot, Shards(Previous));
 			return storage;
 		}
 
+		private static FaultInjectingStorage Faulty(MemoryStorage storage, bool ownsInner = true)
+			=> storage.OffMainThread
+				? new SynchronousFaultInjectingStorage(storage, ownsInner)
+				: new FaultInjectingStorage(storage, ownsInner);
+
 		private static MemoryStorage Clone(MemoryStorage source)
 		{
-			var clone = new MemoryStorage();
+			var clone = new MemoryStorage { OffMainThread = source.OffMainThread };
 			foreach (var pair in source.Data)
 				clone.Data[pair.Key] = (byte[])pair.Value.Clone();
 
@@ -188,7 +196,7 @@ namespace Saesentsessis.Persistence.Tests
 		/// <summary>Loads the slot with a fresh manager and describes what it holds, or how it failed.</summary>
 		private static async StringTask DescribeAsync(string layout, MemoryStorage storage)
 		{
-			using var manager = CreateManager(layout, new FaultInjectingStorage(storage, ownsInner: false));
+			using var manager = CreateManager(layout, Faulty(storage, ownsInner: false));
 
 			try
 			{
@@ -210,7 +218,7 @@ namespace Saesentsessis.Persistence.Tests
 		/// </summary>
 		private static async StringTask SaveCrashingAfterAsync(string layout, MemoryStorage storage, int completed)
 		{
-			var faulty = new FaultInjectingStorage(storage, ownsInner: false);
+			var faulty = Faulty(storage, ownsInner: false);
 			using var manager = CreateManager(layout, faulty);
 			await manager.LoadAsync(Slot);
 			faulty.Log.Clear();
@@ -224,7 +232,7 @@ namespace Saesentsessis.Persistence.Tests
 
 		private static async StringTask DeleteCrashingAfterAsync(string layout, MemoryStorage storage, int completed)
 		{
-			var faulty = new FaultInjectingStorage(storage, ownsInner: false);
+			var faulty = Faulty(storage, ownsInner: false);
 			using var manager = CreateManager(layout, faulty);
 			await manager.LoadAsync(Slot);
 			faulty.Log.Clear();
@@ -238,7 +246,7 @@ namespace Saesentsessis.Persistence.Tests
 
 		private static async IntTask CountSaveStepsAsync(string layout, MemoryStorage baseline)
 		{
-			var faulty = new FaultInjectingStorage(Clone(baseline));
+			var faulty = Faulty(Clone(baseline));
 			using var manager = CreateManager(layout, faulty);
 			await manager.LoadAsync(Slot);
 			faulty.Log.Clear();
@@ -248,7 +256,7 @@ namespace Saesentsessis.Persistence.Tests
 
 		private static async IntTask CountDeleteStepsAsync(string layout, MemoryStorage baseline)
 		{
-			var faulty = new FaultInjectingStorage(Clone(baseline));
+			var faulty = Faulty(Clone(baseline));
 			using var manager = CreateManager(layout, faulty);
 			await manager.LoadAsync(Slot);
 			faulty.Log.Clear();

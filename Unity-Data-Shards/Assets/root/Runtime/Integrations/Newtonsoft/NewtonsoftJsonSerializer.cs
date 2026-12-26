@@ -92,7 +92,7 @@ namespace Saesentsessis.Persistence.Serialization.Newtonsoft
 
 			// CloseOutput: the adapter wraps the pipeline's arena, and disposing the JSON writer
 			// must not be able to end the save.
-			using (var jsonWriter = new JsonTextWriter(text) { CloseOutput = false })
+			using (var jsonWriter = new JsonTextWriter(text) { CloseOutput = false, ArrayPool = JsonCharPool.Instance })
 				_serializer.Serialize(jsonWriter, value, type);
 
 			// Settles any surrogate half the encoder is still carrying.
@@ -103,7 +103,11 @@ namespace Saesentsessis.Persistence.Serialization.Newtonsoft
 		{
 			var json = Utf8NoBom.GetString(data);
 
-			using var reader = new JsonTextReader(new System.IO.StringReader(json));
+			using var reader = new JsonTextReader(new System.IO.StringReader(json))
+			{
+				ArrayPool = JsonCharPool.Instance,
+			};
+
 			return _serializer.Deserialize(reader, type);
 		}
 

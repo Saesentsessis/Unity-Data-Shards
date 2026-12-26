@@ -1,8 +1,8 @@
 # Technical Deep Dive
 
 How a save travels from shards to the storage medium and back, what the package guarantees about memory, threads
-and ownership along the way, and which scripting defines change its behaviour. The allocation figures quoted here
-are derived from the source, not profiled; see [Performance](Performance.md).
+and ownership along the way, and which scripting defines change its behaviour. What it costs, measured:
+[Performance](Performance.md).
 
 ## 1. The Arena
 
@@ -17,8 +17,8 @@ are derived from the source, not profiled; see [Performance](Performance.md).
    `IBufferWriter<byte>`. The boundaries of each blob are recorded as `ShardBlobRange` values (id, offset, length).
 4. **Write.** The layout turns the arena into storage keys and hands them to the storage.
 
-The arena is a `NativeList<byte>`. Its first save in a slot starts at 16 KB and grows as needed; every later save
-starts at the size the previous save of that slot wrote, so in the steady state it never grows during
+The arena is a native buffer. Its first save in a slot starts at 16 KB and grows as needed; every later save
+starts at the size the previous save of that slot wrote plus about 6%, so in the steady state it doesn't grow during
 serialization. The range array is a `NativeArray<ShardBlobRange>` kept per slot and reused across saves; it is
 released when the slot is deleted or the manager disposed.
 
@@ -42,7 +42,7 @@ required the envelope's encoded size to be known exactly before serialization, w
 `EnvelopeCodec.ExactEncodedSize` supplies. An upper bound would not do: the slack would become a gap the format
 can't describe.
 
-**What a save allocates**, in the steady state, not counting the storage medium:
+**What a save allocates in native memory**, in the steady state, not counting the storage medium:
 
 |                        | Per save                                |
 |------------------------|-----------------------------------------|
@@ -231,7 +231,8 @@ or correctness boundary, not an assert:
 The async API is the same with or without [UniTask](https://github.com/Cysharp/UniTask):
 
 - **With UniTask 2.0.0 or newer installed**, the package detects it (the `PERSISTENCE_HAS_UNITASK` version define,
-  nothing to configure) and its async methods return `UniTask` and `UniTask<T>`. Recommended: awaits don't allocate.
+  nothing to configure) and its async methods return `UniTask` and `UniTask<T>`. Recommended: awaits allocate less
+  (see [Performance](Performance.md#unitask)).
 - **Without it**, the same methods return `Task` and `Task<T>`. Returning to the main thread goes through a small
   dispatcher driven by the PlayerLoop (and by `EditorApplication.update` in the Editor), not through a
   `SynchronizationContext`.

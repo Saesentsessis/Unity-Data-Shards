@@ -111,6 +111,8 @@ namespace Saesentsessis.Persistence.Core
 		/// <summary>
 		/// Reads and returns the envelope, payload arena and blob ranges. Caller owns the result.
 		/// </summary>
+		/// <exception cref="SaveNotFoundException">The slot holds no save.</exception>
+		/// <exception cref="SaveCorruptedException">The save is damaged, or of a version this build can't read.</exception>
 		SaveLayoutTask ReadAsync(string slot, Allocator allocator, CancellationToken cancellation = default);
 
 		/// <summary>

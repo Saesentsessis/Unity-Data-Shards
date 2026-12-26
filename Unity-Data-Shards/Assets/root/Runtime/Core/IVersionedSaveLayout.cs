@@ -48,7 +48,7 @@ namespace Saesentsessis.Persistence.Core
 
 		/// <summary>
 		/// <see cref="ISaveLayout.ReadAsync"/> of a kept version. Throws
-		/// <see cref="System.InvalidOperationException"/> when the slot has no such version.
+		/// <see cref="SaveNotFoundException"/> when the slot has no such version.
 		/// </summary>
 		SaveLayoutTask ReadVersionAsync(string slot, string version, Allocator allocator, CancellationToken cancellation = default);
 

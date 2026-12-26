@@ -20,16 +20,16 @@ using BoolTask = Cysharp.Threading.Tasks.UniTask<bool>;
 using IntTask = Cysharp.Threading.Tasks.UniTask<int>;
 using SlotMetadataTask = Cysharp.Threading.Tasks.UniTask<Saesentsessis.Persistence.Core.SlotMetadata>;
 using SaveResultTask = Cysharp.Threading.Tasks.UniTask<Saesentsessis.Persistence.SaveResult>;
-using LoadResultTask = Cysharp.Threading.Tasks.UniTask<System.Collections.Generic.IReadOnlyList<Saesentsessis.Persistence.Core.IDataShard>>;
-using ShardArrayTask = Cysharp.Threading.Tasks.UniTask<Saesentsessis.Persistence.Core.IDataShard[]>;
+using LoadResultTask = Cysharp.Threading.Tasks.UniTask<Saesentsessis.Persistence.LoadResult>;
+using ShardListTask = Cysharp.Threading.Tasks.UniTask<System.Collections.Generic.IReadOnlyList<Saesentsessis.Persistence.Core.IDataShard>>;
 #else
 using TaskType = System.Threading.Tasks.Task;
 using BoolTask = System.Threading.Tasks.Task<bool>;
 using IntTask = System.Threading.Tasks.Task<int>;
 using SlotMetadataTask = System.Threading.Tasks.Task<Saesentsessis.Persistence.Core.SlotMetadata>;
 using SaveResultTask = System.Threading.Tasks.Task<Saesentsessis.Persistence.SaveResult>;
-using LoadResultTask = System.Threading.Tasks.Task<System.Collections.Generic.IReadOnlyList<Saesentsessis.Persistence.Core.IDataShard>>;
-using ShardArrayTask = System.Threading.Tasks.Task<Saesentsessis.Persistence.Core.IDataShard[]>;
+using LoadResultTask = System.Threading.Tasks.Task<Saesentsessis.Persistence.LoadResult>;
+using ShardListTask = System.Threading.Tasks.Task<System.Collections.Generic.IReadOnlyList<Saesentsessis.Persistence.Core.IDataShard>>;
 #endif
 
 namespace Saesentsessis.Persistence
@@ -37,6 +37,9 @@ namespace Saesentsessis.Persistence
 	public sealed class SaveManager : IDisposable
 	{
 		private const int MinArenaCapacity = 16 * 1024;
+
+		// What a serializer that states no size asks for (the writer's default chunk).
+		private const int ArenaSlack = 256;
 
 		// Cached: a lambda passed to ConditionalWeakTable.GetValue would be a new delegate per call.
 		private static readonly ConditionalWeakTable<object, LastSlot>.CreateValueCallback CreateLastSlot
@@ -445,22 +448,61 @@ namespace Saesentsessis.Persistence
 			}
 		}
 
-		public LoadResultTask LoadAsync(string slot, CancellationToken cancellation = default)
+		/// <summary>
+		/// Loads the slot's save: every shard, migrated to its class's current schema, in the order they were saved.
+		/// Throws when it can't; <see cref="TryLoadAsync"/> returns the reason instead.
+		/// </summary>
+		public ShardListTask LoadAsync(string slot, CancellationToken cancellation = default)
+		{
+			EnsureSlotIsValid(slot);
+
+			return LoadOrThrowAsync(slot, null, cancellation);
+		}
+
+		/// <summary>Loads a kept version of the slot, exactly as <see cref="LoadAsync"/> loads the live save.</summary>
+		/// <exception cref="NotSupportedException">The layout doesn't implement <see cref="IVersionedSaveLayout"/>.</exception>
+		public ShardListTask LoadVersionAsync(string slot, string version, CancellationToken cancellation = default)
+		{
+			EnsureSlotIsValid(slot);
+			SlotVersionNames.ThrowIfInvalid(version);
+			RequireVersions();
+
+			return LoadOrThrowAsync(slot, version, cancellation);
+		}
+
+		/// <summary>
+		/// <see cref="LoadAsync"/> for a load that may fail: returns how it ended (<see cref="LoadResult.Status"/>)
+		/// instead of throwing, and whether shards were migrated or a crash cost the last save.
+		/// </summary>
+		/// <remarks>
+		/// Still thrown: a slot name the layout refuses, a disposed manager, an operation on a slot that is already
+		/// in use (integrity checks), and <see cref="OperationCanceledException"/> once
+		/// <paramref name="cancellation"/> is cancelled. Nothing on storage changes when a load fails.
+		/// </remarks>
+		public LoadResultTask TryLoadAsync(string slot, CancellationToken cancellation = default)
 		{
 			EnsureSlotIsValid(slot);
 
 			return LoadCoreAsync(slot, null, cancellation);
 		}
 
-		/// <summary>Loads a kept version of the slot, exactly as <see cref="LoadAsync"/> loads the live save.</summary>
+		/// <summary><see cref="TryLoadAsync"/> for a kept version of the slot.</summary>
 		/// <exception cref="NotSupportedException">The layout doesn't implement <see cref="IVersionedSaveLayout"/>.</exception>
-		public LoadResultTask LoadVersionAsync(string slot, string version, CancellationToken cancellation = default)
+		public LoadResultTask TryLoadVersionAsync(string slot, string version, CancellationToken cancellation = default)
 		{
 			EnsureSlotIsValid(slot);
 			SlotVersionNames.ThrowIfInvalid(version);
 			RequireVersions();
 
 			return LoadCoreAsync(slot, version, cancellation);
+		}
+
+		private async ShardListTask LoadOrThrowAsync(string slot, string version, CancellationToken cancellation)
+		{
+			LoadResult result = await LoadCoreAsync(slot, version, cancellation);
+			result.ThrowIfFailed();
+
+			return result.Shards;
 		}
 
 		private async LoadResultTask LoadCoreAsync(string slot, string version, CancellationToken cancellation)
@@ -473,9 +515,14 @@ namespace Saesentsessis.Persistence
 
 				try
 				{
-					var shards = await _pipeline.LoadAsync(slot, version, _migrations, cancellation);
+					LoadResult result = await _pipeline.LoadAsync(slot, version, _migrations, cancellation);
 
-					for (var i = shards.Length - 1; i >= 0; i--)
+					if (result.IsLoaded == false)
+						return result;
+
+					IReadOnlyList<IDataShard> shards = result.Shards;
+
+					for (int i = shards.Count - 1; i >= 0; i--)
 						shards[i].ClearDirty();
 
 					// A version's shards are clean, but they are not what the slot holds.
@@ -484,7 +531,7 @@ namespace Saesentsessis.Persistence
 					else
 						_slotOrigins.Remove(slot);
 
-					return shards;
+					return result;
 				}
 				finally
 				{
@@ -1232,6 +1279,14 @@ namespace Saesentsessis.Persistence
 			}
 		}
 
+		// The array is rented: only the first entries, one per stored type, are this load's.
+		private static bool AnyMigrated(bool[] needsMigration, int typeCount)
+			=> Array.IndexOf(needsMigration, true, 0, typeCount) >= 0;
+
+		// A timeout inside a storage is an OperationCanceledException too, but the caller didn't ask for it.
+		private static bool IsCancellation(Exception exception, CancellationToken cancellation)
+			=> exception is OperationCanceledException && cancellation.IsCancellationRequested;
+
 		private static void ReleaseResolved(Type[] types, int[] currentVersions, bool[] needsMigration)
 		{
 			ArrayPool<Type>.Shared.Return(types, clearArray: true);
@@ -1275,7 +1330,10 @@ namespace Saesentsessis.Persistence
 					var currentVersion = currentVersions[typeIndex];
 
 					if (storedVersion > currentVersion)
-						throw new InvalidOperationException($"Data version ({storedVersion}) exceeds schema version ({currentVersion}) for {types[typeIndex].Name}.");
+						throw new SaveCorruptedException(
+							$"Data version ({storedVersion}) exceeds schema version ({currentVersion}) for " +
+							$"{types[typeIndex].Name}: a newer build wrote this save.",
+							SaveCorruptedExceptionReason.UnsupportedVersion);
 
 					shards[i] = (IDataShard)serializer.Deserialize(blob, types[typeIndex]);
 				}
@@ -1332,8 +1390,11 @@ namespace Saesentsessis.Persistence
 			/// <summary>Writes the save, keeping the previous one as <paramref name="keepPreviousAs"/> when given; returns whether one was kept.</summary>
 			BoolTask SaveAsync(string slot, string keepPreviousAs, SaveEnvelope envelope, IReadOnlyList<IDataShard> shards, NativeBitArray snapshot, int blobCount, CancellationToken cancellation);
 
-			/// <summary>Loads the live save, or the version <paramref name="version"/> when given.</summary>
-			ShardArrayTask LoadAsync(string slot, string version, MigrationRegistry migrations, CancellationToken cancellation);
+			/// <summary>
+			/// Loads the live save, or the version <paramref name="version"/> when given. A failure is in the
+			/// result; only a cancelled <paramref name="cancellation"/> throws.
+			/// </summary>
+			LoadResultTask LoadAsync(string slot, string version, MigrationRegistry migrations, CancellationToken cancellation);
 			BoolTask ExistsAsync(string slot, CancellationToken cancellation);
 			TaskType DeleteAsync(string slot, CancellationToken cancellation);
 		}
@@ -1519,11 +1580,20 @@ namespace Saesentsessis.Persistence
 					buffer.Dispose();
 			}
 
-			public async ShardArrayTask LoadAsync(string slot, string version, MigrationRegistry migrations, CancellationToken cancellation)
+			public async LoadResultTask LoadAsync(string slot, string version, MigrationRegistry migrations, CancellationToken cancellation)
 			{
-				var result = version == null
-					? await _layout.ReadAsync(slot, Allocator.Persistent, cancellation)
-					: await _versions.ReadVersionAsync(slot, version, Allocator.Persistent, cancellation);
+				SaveLayoutResult result;
+
+				try
+				{
+					result = version == null
+						? await _layout.ReadAsync(slot, Allocator.Persistent, cancellation)
+						: await _versions.ReadVersionAsync(slot, version, Allocator.Persistent, cancellation);
+				}
+				catch (Exception exception) when (IsCancellation(exception, cancellation) == false)
+				{
+					return LoadResult.FromException(exception, LoadStatus.StorageFailed);
+				}
 
 				try
 				{
@@ -1535,7 +1605,10 @@ namespace Saesentsessis.Persistence
 						if (background)
 							await PersistenceTask.SwitchToThreadPool();
 
-						return Deserialize(_serializer, migrations, result, types, currentVersions, needsMigration, cancellation);
+						IDataShard[] shards = Deserialize(_serializer, migrations, result, types, currentVersions,
+							needsMigration, cancellation);
+
+						return new LoadResult(shards, AnyMigrated(needsMigration, result.Envelope.TypeCount), result.RecoveredFromCrash);
 					}
 					finally
 					{
@@ -1544,6 +1617,10 @@ namespace Saesentsessis.Persistence
 
 						ReleaseResolved(types, currentVersions, needsMigration);
 					}
+				}
+				catch (Exception exception) when (IsCancellation(exception, cancellation) == false)
+				{
+					return LoadResult.FromException(exception, LoadStatus.DeserializationFailed);
 				}
 				finally
 				{
@@ -1569,7 +1646,13 @@ namespace Saesentsessis.Persistence
 				if (blobCount == 0)
 					return 1;
 
-				return _arenaSizeHints.TryGetValue(slot, out var hint) ? Math.Max(hint, MinArenaCapacity) : MinArenaCapacity;
+				if (_arenaSizeHints.TryGetValue(slot, out int previous) == false)
+					return MinArenaCapacity;
+
+				// A little more than last time: a save grows by a few bytes far more often than by a lot, and an
+				// arena one byte short doubles.
+				long capacity = previous + previous / 16L + ArenaSlack;
+				return (int)Math.Min(Math.Max(capacity, MinArenaCapacity), int.MaxValue);
 			}
 
 			private static void Serialize(ISerializer serializer, IReadOnlyList<IDataShard> shards,
@@ -1680,9 +1763,18 @@ namespace Saesentsessis.Persistence
 				}
 			}
 
-			public async ShardArrayTask LoadAsync(string slot, string version, MigrationRegistry migrations, CancellationToken cancellation)
+			public async LoadResultTask LoadAsync(string slot, string version, MigrationRegistry migrations, CancellationToken cancellation)
 			{
-				var result = await _layout.ReadAsync(slot, cancellation);
+				ManagedSaveLayoutResult result;
+
+				try
+				{
+					result = await _layout.ReadAsync(slot, cancellation);
+				}
+				catch (Exception exception) when (IsCancellation(exception, cancellation) == false)
+				{
+					return LoadResult.FromException(exception, LoadStatus.StorageFailed);
+				}
 
 				try
 				{
@@ -1694,7 +1786,10 @@ namespace Saesentsessis.Persistence
 						if (background)
 							await PersistenceTask.SwitchToThreadPool();
 
-						return Deserialize(_serializer, migrations, result, types, currentVersions, needsMigration, cancellation);
+						IDataShard[] shards = Deserialize(_serializer, migrations, result, types, currentVersions,
+							needsMigration, cancellation);
+
+						return new LoadResult(shards, AnyMigrated(needsMigration, result.Envelope.TypeCount), false);
 					}
 					finally
 					{
@@ -1703,6 +1798,10 @@ namespace Saesentsessis.Persistence
 
 						ReleaseResolved(types, currentVersions, needsMigration);
 					}
+				}
+				catch (Exception exception) when (IsCancellation(exception, cancellation) == false)
+				{
+					return LoadResult.FromException(exception, LoadStatus.DeserializationFailed);
 				}
 				finally
 				{

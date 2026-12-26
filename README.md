@@ -16,7 +16,7 @@ modeled as a flat set of **shards** — GUID-identified units serialized indepen
 flowing through a zero-copy arena pipeline into pluggable serializers, layouts, and
 storage backends.
 
-One payload-sized allocation per save — the arena — regardless of shard count, plus a bitmask of
+One payload-sized native allocation per save — the arena — regardless of shard count, plus a bitmask of
 the dirty set. Shards are serialized into their final position, so the recommended configuration
 copies the payload zero times on its way to disk. No exact-size buffer contracts. No main-thread
 serialization stalls.
@@ -54,7 +54,7 @@ IDataShard[] ──► ISerializer ──► arena (NativeList<byte> / pooled by
 ## Core Features
 
 - **Arena Pipeline:** all shard bytes land in one contiguous buffer indexed by
-blittable `(id, offset, length)` ranges. **One** payload-sized allocation per save whatever the
+blittable `(id, offset, length)` ranges. **One** payload-sized native allocation per save whatever the
 shard count — the range array is reused per slot, and layouts reserve their framing inside the
 arena rather than assembling in a buffer of their own. Disposal is a couple of frees instead of one
 per shard.
@@ -96,6 +96,9 @@ samples.
 backups, listed, loaded and restored through `SaveManager`. With `FileStorage` keeping the previous
 save is a rename, no extra I/O; multi-file versions share the shard files that didn't change. The
 Backups sample adds timed automatic backups and a load that restores the newest version that loads.
+- **Autosave sample:** saves on a timer, on pause, focus loss and quit, keeps the last few autosaves as
+versions of one slot, and lets the game block triggers while it mustn't be saved (a cutscene, a fight), with a
+window that shows who blocks what. Needs `com.saesentsessis.unity-collections-specialized`.
 
 ## Key Types
 
@@ -157,6 +160,7 @@ postfix set (see [Listing slots](https://github.com/Saesentsessis/Unity-Data-Sha
 | Save Viewer           | Editor window that lists and decodes the slots of any backend.                      | [Save Viewer](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/SaveViewer.md)            |
 | `IStorageDescriptor`  | Serializable recipes for storages, transforms and layouts, picked in the Inspector. | [Descriptors](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/Descriptors.md)           |
 | `ISlotMetadataLayout` | An optional file per save, in your own format, read without loading the save.       | [Slot Metadata](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/SlotMetadata.md)        |
+| `SlotName`            | Turns a name a player typed into a slot name that is safe everywhere, and back.     | [Slot Names](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/SlotName.md)               |
 
 How it works inside: [Technical Deep Dive](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/TechnicalDeepDive.md). What each configuration costs:
 [Performance](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/Performance.md).
@@ -221,10 +225,20 @@ loaded.TryGet<PlayerShard>(playerId, out var player);
 
 ## Performance
 
-The cheapest configuration, single-file + `FileStorage` + a serializer that writes through `IBufferWriter<byte>`,
-allocates one buffer the size of the save and copies the payload zero times. `UnityJsonSerializer` costs about 3x
-that, and `PlayerPrefsStorage` adds about 2.67x the save size. Figures for every configuration and how they are
-derived: [Performance](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/Performance.md).
+Measured in an IL2CPP Windows player (i5-11400F, NVMe SSD) with 100 shards of 1 KB, `FileStorage` and the built-in
+`UnityJsonSerializer`:
+
+|                                              | Main thread | Total  | Garbage |
+|----------------------------------------------|-------------|--------|---------|
+| Single-file, save everything                 | 0.11 ms     | 3.9 ms | 201 KB  |
+| Single-file, load                            | 0.06 ms     | 1.3 ms | 369 KB  |
+| Multi-file, save one changed shard           | 0.12 ms     | 3.6 ms | 11 KB   |
+| By hand: `JsonUtility` + `File.WriteAllText` | 5.4 ms      | 5.4 ms | 204 KB  |
+
+The garbage is the serializer's: with one that allocates nothing, a single-file save leaves 2.6 KB, whatever its size.
+Multi-file is slow when everything changes (about 0.12 s for 100 files), so pick the layout by how much of a save
+changes. Every configuration, larger saves and how to repeat the measurement:
+[Performance](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/Performance.md).
 
 ## Requirements
 
@@ -263,8 +277,8 @@ Or manually add the scoped registry to your `Packages/manifest.json`:
 }
 ```
 
-It is also recommended (but not required) to install a `com.cysharp.unitask` package, as it provides zero-allocation
-awaits workflow inside Unity context:
+It is also recommended (but not required) to install the `com.cysharp.unitask` package: awaiting the package's calls then
+allocates less, and they usually end a frame sooner:
 
 ```json
 {

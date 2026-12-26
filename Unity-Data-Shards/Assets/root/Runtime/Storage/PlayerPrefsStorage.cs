@@ -148,7 +148,7 @@ namespace Saesentsessis.Persistence.Storage
 					return new StorageReadResult(result);
 				
 				result.Dispose();
-				throw new InvalidOperationException($"[PlayerPrefsStorage] Corrupted base64 payload for key '{key}'.");
+				throw new SaveCorruptedException($"[PlayerPrefsStorage] Corrupted base64 payload for key '{key}'.");
 			}
 		}
 
