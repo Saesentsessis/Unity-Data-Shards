@@ -230,10 +230,10 @@ Measured in an IL2CPP Windows player (i5-11400F, NVMe SSD) with 100 shards of 1 
 
 |                                              | Main thread | Total  | Garbage |
 |----------------------------------------------|-------------|--------|---------|
-| Single-file, save everything                 | 0.11 ms     | 3.9 ms | 201 KB  |
-| Single-file, load                            | 0.06 ms     | 1.3 ms | 369 KB  |
+| Single-file, save everything                 | 0.14 ms     | 4.3 ms | 201 KB  |
+| Single-file, load                            | 0.06 ms     | 1.2 ms | 369 KB  |
 | Multi-file, save one changed shard           | 0.12 ms     | 3.6 ms | 11 KB   |
-| By hand: `JsonUtility` + `File.WriteAllText` | 5.4 ms      | 5.4 ms | 204 KB  |
+| By hand: `JsonUtility` + `File.WriteAllText` | 5.8 ms      | 5.8 ms | 204 KB  |
 
 The garbage is the serializer's: with one that allocates nothing, a single-file save leaves 2.6 KB, whatever its size.
 Multi-file is slow when everything changes (about 0.12 s for 100 files), so pick the layout by how much of a save

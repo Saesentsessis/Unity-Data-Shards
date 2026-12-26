@@ -1429,6 +1429,9 @@ namespace Saesentsessis.Persistence
 			private readonly ICleanableSaveLayout _cleanup;
 			private readonly ISynchronousSaveLayout _synchronous;
 
+			// Null outside the Editor and for layouts that write every shard anyway.
+			private readonly DirtyCheck _dirtyCheck;
+
 			public UnmanagedPipeline(ISerializer serializer, ISaveLayout layout)
 			{
 				_serializer = serializer;
@@ -1438,6 +1441,8 @@ namespace Saesentsessis.Persistence
 				_metadata = layout as ISlotMetadataLayout;
 				_cleanup = layout as ICleanableSaveLayout;
 				_synchronous = layout as ISynchronousSaveLayout;
+
+				_dirtyCheck = DirtyCheck.CreateFor(_incremental, layout.RequiresFullSnapshot);
 
 				WarnIfIncrementalWithoutMembership(layout, layout.RequiresFullSnapshot);
 			}
@@ -1469,6 +1474,8 @@ namespace Saesentsessis.Persistence
 						await PersistenceTask.SwitchToThreadPool();
 
 					Serialize(_serializer, shards, snapshot, arena, ranges, header, blobPrefix, cancellation);
+					_dirtyCheck?.OnSerialized(slot, _serializer, shards, snapshot, arena.AsArray().AsReadOnlySpan(),
+						ranges.AsReadOnlySpan());
 
 					// Layouts/storages may touch Unity APIs — hand off from the main thread.
 					if (background)
@@ -1514,6 +1521,8 @@ namespace Saesentsessis.Persistence
 				{
 					// On this thread, never the pool: coming back from it would need a thread this save may not get.
 					Serialize(_serializer, shards, snapshot, arena, ranges, header, blobPrefix, CancellationToken.None);
+					_dirtyCheck?.OnSerialized(slot, _serializer, shards, snapshot, arena.AsArray().AsReadOnlySpan(),
+						ranges.AsReadOnlySpan());
 					_arenaSizeHints[slot] = arena.WrittenLength;
 
 					return _synchronous.Write(new LayoutWrite
@@ -1607,6 +1616,7 @@ namespace Saesentsessis.Persistence
 
 						IDataShard[] shards = Deserialize(_serializer, migrations, result, types, currentVersions,
 							needsMigration, cancellation);
+						_dirtyCheck?.OnLoaded(_serializer, shards);
 
 						return new LoadResult(shards, AnyMigrated(needsMigration, result.Envelope.TypeCount), result.RecoveredFromCrash);
 					}
@@ -1697,12 +1707,15 @@ namespace Saesentsessis.Persistence
 #endif
 
 			private readonly IIncrementalSaveLayout _incremental;
+			private readonly DirtyCheck _dirtyCheck;
 
 			public ManagedPipeline(ISerializer serializer, IManagedSaveLayout layout)
 			{
 				_serializer = serializer;
 				_layout = layout;
 				_incremental = layout as IIncrementalSaveLayout;
+
+				_dirtyCheck = DirtyCheck.CreateFor(_incremental, layout.RequiresFullSnapshot);
 
 				WarnIfIncrementalWithoutMembership(layout, layout.RequiresFullSnapshot);
 			}
@@ -1742,6 +1755,8 @@ namespace Saesentsessis.Persistence
 						await PersistenceTask.SwitchToThreadPool();
 
 					Serialize(_serializer, shards, snapshot, arena, ranges, blobCount, cancellation);
+					_dirtyCheck?.OnSerialized(slot, _serializer, shards, snapshot, arena.WrittenSpan,
+						ranges.AsSpan(0, blobCount));
 
 					if (background)
 						await PersistenceTask.SwitchToMainThread(cancellation);
@@ -1788,6 +1803,7 @@ namespace Saesentsessis.Persistence
 
 						IDataShard[] shards = Deserialize(_serializer, migrations, result, types, currentVersions,
 							needsMigration, cancellation);
+						_dirtyCheck?.OnLoaded(_serializer, shards);
 
 						return new LoadResult(shards, AnyMigrated(needsMigration, result.Envelope.TypeCount), false);
 					}

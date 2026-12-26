@@ -39,6 +39,9 @@ var manager = new SaveManager(new UnityJsonSerializer(), new SingleFileSaveLayou
 - **Listing, `ExistsAsync` and `DeleteAsync` go straight to the inner storage.** The chain changes values, never
   keys. Sizes in a listing are the bytes at rest (compressed, encrypted). If the inner storage can't list,
   `PopulateAsync` throws `NotSupportedException`.
+- **The chain runs where the file does.** Over `FileStorage`, transforming and reading or writing are one trip to the
+  thread pool, so compressing a large save doesn't stall a frame. Over a storage that stays on the main thread
+  (PlayerPrefs, Cloud Save, WebGL), the chain does too.
 - **No transforms means no work.** With an empty chain every call goes straight through.
 
 > [!IMPORTANT]

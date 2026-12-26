@@ -11,6 +11,7 @@ using Saesentsessis.Persistence.Core;
 using Saesentsessis.Persistence.Layout;
 using Saesentsessis.Persistence.Serialization;
 using Saesentsessis.Persistence.Storage;
+using Saesentsessis.Persistence.Storage.Transforms;
 using Unity.Collections;
 using Unity.Profiling;
 using UnityEngine;
@@ -43,13 +44,18 @@ namespace Saesentsessis.Persistence.Tests.Benchmarks
 	public class SavePipelineBenchmark
 	{
 		private const string Slot = "bench";
+		private const string CompressedStorage = "FileStorage + Deflate";
 		private const int Warmup = 8;
 		private const int Iterations = 10;
 		private const int TimedIterations = 41;
+		private const int FewestTimedIterations = 11;
 		private const int FrameIterations = 3;
 		private const int GameFrameRate = 60;
-		private const int TimeoutMilliseconds = 20 * 60 * 1000;
+		private const int TimeoutMilliseconds = 60 * 60 * 1000;
 		private const int ControlBytes = 1024 * 1024;
+
+		// Slow storage gets fewer timed runs, not a longer benchmark.
+		private static readonly TimeSpan _timingBudget = TimeSpan.FromSeconds(8);
 
 		private readonly StringBuilder _report = new();
 		private ProfilerRecorder _garbage;
@@ -60,13 +66,16 @@ namespace Saesentsessis.Persistence.Tests.Benchmarks
 		private int _framesTaken;
 		private int _previousFrameRate;
 		private int _previousVSync;
+		private int _previousSleepTimeout;
 
 		[SetUp]
 		public void SetUp()
 		{
 			_previousFrameRate = Application.targetFrameRate;
 			_previousVSync = QualitySettings.vSyncCount;
+			_previousSleepTimeout = Screen.sleepTimeout;
 			QualitySettings.vSyncCount = 0;
+			Screen.sleepTimeout = SleepTimeout.NeverSleep;
 			Application.targetFrameRate = -1;
 
 			string root = Environment.GetEnvironmentVariable("UDS_BENCH_DIR");
@@ -82,6 +91,7 @@ namespace Saesentsessis.Persistence.Tests.Benchmarks
 		{
 			Application.targetFrameRate = _previousFrameRate;
 			QualitySettings.vSyncCount = _previousVSync;
+			Screen.sleepTimeout = _previousSleepTimeout;
 			_garbage.Dispose();
 			Directory.Delete(_directory, true);
 		}
@@ -103,7 +113,11 @@ namespace Saesentsessis.Persistence.Tests.Benchmarks
 				while (table.MoveNext())
 					yield return table.Current;
 
-			Debug.Log(_report.ToString());
+			// Line by line: Android's log cuts a long message.
+			foreach (string line in _report.ToString().Split('\n'))
+				Debug.LogFormat(LogType.Log, LogOption.NoStacktrace, null, "{0}", line.TrimEnd());
+
+			Debug.Log("[Bench] end");
 		}
 
 		private static IEnumerable<Case> AllCases()
@@ -112,6 +126,9 @@ namespace Saesentsessis.Persistence.Tests.Benchmarks
 				foreach (string layout in new[] { "single-file", "multi-file" })
 					foreach (string serializer in Serializers())
 						yield return new Case(serializer, layout, storage);
+
+			foreach (string serializer in Serializers())
+				yield return new Case(serializer, "single-file", CompressedStorage);
 		}
 
 		private static IEnumerable<Case> SingleFileCases()
@@ -215,7 +232,7 @@ namespace Saesentsessis.Persistence.Tests.Benchmarks
 					_report.AppendLine($" {_framesTaken} |");
 				}
 
-				if (current.Storage == "FileStorage")
+				if (current.Storage != "PlayerPrefsStorage")
 				{
 					IEnumerator immediate = MeasureCall($"{label} save all, immediately |", () =>
 					{
@@ -276,13 +293,14 @@ namespace Saesentsessis.Persistence.Tests.Benchmarks
 
 			yield return null;
 			double garbage = (_garbage.LastValue - _idleGarbage) / Iterations;
-			var times = new double[TimedIterations];
+			var times = new List<double>(TimedIterations);
+			Stopwatch budget = Stopwatch.StartNew();
 
-			for (var i = 0; i < TimedIterations; i++)
+			while (HasTimeFor(times.Count, budget))
 			{
 				long start = Stopwatch.GetTimestamp();
 				call();
-				times[i] = (Stopwatch.GetTimestamp() - start) * 1000.0 / Stopwatch.Frequency;
+				times.Add((Stopwatch.GetTimestamp() - start) * 1000.0 / Stopwatch.Frequency);
 			}
 
 			string time = Milliseconds(Median(times));
@@ -377,14 +395,15 @@ namespace Saesentsessis.Persistence.Tests.Benchmarks
 			yield return null;
 			double garbage = (_garbage.LastValue - _idleGarbage) / Iterations;
 
-			var main = new double[TimedIterations];
-			var total = new double[TimedIterations];
+			var main = new List<double>(TimedIterations);
+			var total = new List<double>(TimedIterations);
+			Stopwatch budget = Stopwatch.StartNew();
 
-			for (var i = 0; i < TimedIterations; i++)
+			while (HasTimeFor(total.Count, budget))
 			{
 				(TimeSpan mainThread, TimeSpan all) = pump.Run(run);
-				main[i] = mainThread.TotalMilliseconds;
-				total[i] = all.TotalMilliseconds;
+				main.Add(mainThread.TotalMilliseconds);
+				total.Add(all.TotalMilliseconds);
 			}
 
 			yield return null;
@@ -415,10 +434,16 @@ namespace Saesentsessis.Persistence.Tests.Benchmarks
 
 		private void SampleNative() => _nativePeak = Math.Max(_nativePeak, Profiler.GetTotalAllocatedMemoryLong());
 
-		private IStorage CreateStorage(Case current)
-			=> current.Storage == "FileStorage"
-				? new FileStorage(Path.Combine(_directory, current.Layout))
-				: new PlayerPrefsStorage(".uds-bench");
+		private static bool HasTimeFor(int done, Stopwatch budget)
+			=> done < TimedIterations && (done < FewestTimedIterations || budget.Elapsed < _timingBudget);
+
+		private IStorage CreateStorage(Case current) => current.Storage switch
+		{
+			"FileStorage" => new FileStorage(Path.Combine(_directory, current.Layout)),
+			CompressedStorage => new TransformStorage(new FileStorage(Path.Combine(_directory, "deflate")),
+				new DeflateTransform()),
+			_ => new PlayerPrefsStorage(".uds-bench"),
+		};
 
 		private static SaveManager CreateManager(Case current, IStorage storage)
 		{
@@ -458,7 +483,9 @@ namespace Saesentsessis.Persistence.Tests.Benchmarks
 		private static long Stored(Case current, int count, int size)
 		{
 			var storage = new MemoryStorage();
-			using SaveManager manager = CreateManager(current, storage);
+			using SaveManager manager = CreateManager(current, current.Storage == CompressedStorage
+				? new TransformStorage(storage, new DeflateTransform())
+				: storage);
 
 			if (manager.TrySaveImmediately(Slot, CreateStore(count, size), default, out _) == false)
 				throw new InvalidOperationException("Nothing else uses this storage.");
@@ -466,10 +493,10 @@ namespace Saesentsessis.Persistence.Tests.Benchmarks
 			return storage.Data.Values.Sum(static data => (long)data.Length);
 		}
 
-		private static double Median(double[] values)
+		private static double Median(IEnumerable<double> values)
 		{
-			Array.Sort(values);
-			return values[values.Length / 2];
+			double[] sorted = values.OrderBy(static value => value).ToArray();
+			return sorted[sorted.Length / 2];
 		}
 
 		private static string Kilobytes(double bytes)

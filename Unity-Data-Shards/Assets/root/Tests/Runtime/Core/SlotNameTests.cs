@@ -122,9 +122,16 @@ namespace Saesentsessis.Persistence.Tests
 		[Test]
 		public void TryCreate_HalfASurrogatePair_IsInvalid()
 		{
-			// Built here: an attribute can't carry a lone surrogate.
-			foreach (string name in new[] { "a" + '\uD83E', '\uDDD9' + "a", "" + '\uD83E' + '\uD83E' })
+			// From characters: neither an attribute nor, in an IL2CPP player, a string literal can carry half a pair,
+			// and the compiler makes a literal of "a" + '\uD83E'.
+			foreach (char[] characters in new[]
 			{
+				new[] { 'a', '\uD83E' },
+				new[] { '\uDDD9', 'a' },
+				new[] { '\uD83E', '\uD83E' },
+			})
+			{
+				var name = new string(characters);
 				Assert.IsFalse(SlotName.TryCreate(name, out _, out SlotNameError error));
 				Assert.AreEqual(SlotNameError.InvalidCharacter, error);
 			}

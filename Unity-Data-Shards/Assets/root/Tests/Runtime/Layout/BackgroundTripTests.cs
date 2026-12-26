@@ -174,6 +174,46 @@ namespace Saesentsessis.Persistence.Tests
 		});
 
 		[UnityTest]
+		public IEnumerator TransformStorage_SingleFile_RunsTheChainWhereTheStorageCanFollow(
+			[Values] bool offMainThread) => AsyncTest.Run(async () =>
+		{
+			var transform = new ScratchTransform();
+			var inner = new MemoryStorage { OffMainThread = offMainThread };
+			using var manager = new SaveManager(new UnityJsonSerializer(),
+				new SingleFileSaveLayout(new TransformStorage(inner, transform)));
+			List<IDataShard> shards = Shards(1);
+
+			await manager.SaveAsync(Slot, shards);
+			Change(shards, 2);
+			await manager.SaveAsync(Slot, shards, new SaveOptions(keepPreviousAs: "old"));
+			Assert.AreEqual(Expected(2), Describe(await manager.LoadAsync(Slot)));
+			Assert.AreEqual(Expected(1), Describe(await manager.LoadVersionAsync(Slot, "old")));
+
+			Assert.AreEqual(4, transform.Calls);
+			Assert.AreEqual(offMainThread ? 0 : 4, transform.CallsOnMainThread);
+		});
+
+		[UnityTest]
+		public IEnumerator TransformStorage_CancelledOnThePool_ThrowsAndWritesNothing() => AsyncTest.Run(async () =>
+		{
+			var inner = new MemoryStorage { OffMainThread = true };
+			using var storage = new TransformStorage(inner, new ScratchTransform());
+			using var cancellation = new CancellationTokenSource();
+			var data = new NativeArray<byte>(64, Allocator.Persistent);
+			cancellation.Cancel();
+
+			try
+			{
+				await ExpectCancelled(async () => await storage.WriteAsync("key", data, cancellation.Token));
+				CollectionAssert.IsEmpty(inner.Data.Keys);
+			}
+			finally
+			{
+				data.Dispose();
+			}
+		});
+
+		[UnityTest]
 		public IEnumerator TransformStorage_UsedFromTwoThreads_RunsOneCallAtATime() => AsyncTest.Run(async () =>
 		{
 			string directory = Path.Combine(Path.GetTempPath(), "uds-trip-" + Guid.NewGuid().ToString("N"));
@@ -394,6 +434,8 @@ namespace Saesentsessis.Persistence.Tests
 
 			public int Calls { get; private set; }
 
+			public int CallsOnMainThread { get; private set; }
+
 			public bool HasOverlapped { get; private set; }
 
 			public void Apply(ReadOnlySpan<byte> src, System.Buffers.IBufferWriter<byte> dst) => Copy(src, dst);
@@ -404,6 +446,9 @@ namespace Saesentsessis.Persistence.Tests
 			{
 				if (Interlocked.Increment(ref _running) != 1)
 					HasOverlapped = true;
+
+				if (PersistenceTask.IsMainThread)
+					CallsOnMainThread++;
 
 				src.CopyTo(_scratch);
 				Thread.SpinWait(2000);

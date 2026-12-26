@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Threading;
 using Saesentsessis.Persistence.Buffers;
 using Saesentsessis.Persistence.Core;
+using Saesentsessis.Persistence.Threading;
 using Unity.Collections;
 #if PERSISTENCE_HAS_UNITASK
 using TaskType = Cysharp.Threading.Tasks.UniTask;
@@ -113,6 +114,15 @@ namespace Saesentsessis.Persistence.Storage
 			if (_transforms.Length == 0)
 				return await _inner.TryReadAsync(key, allocator, cancellation);
 
+			// Compressing or encrypting a large save takes milliseconds, so the chain goes to the thread pool with the
+			// file it belongs to wherever the inner storage can follow it there.
+			PatientStorage background = PatientStorage.Over(_inner, cancellation);
+
+			if (background != null)
+				return await PersistenceTask.RunOnThreadPool(
+					static state => state.storage.ReadThrough(state.background, state.key, state.allocator),
+					(storage: this, background, key, allocator));
+
 			var inner = await _inner.TryReadAsync(key, Allocator.Persistent, cancellation);
 
 			if (!inner.Found)
@@ -137,6 +147,16 @@ namespace Saesentsessis.Persistence.Storage
 			if (_transforms.Length == 0)
 			{
 				await _inner.WriteAsync(key, data, cancellation);
+				return;
+			}
+
+			PatientStorage background = PatientStorage.Over(_inner, cancellation);
+
+			if (background != null)
+			{
+				await PersistenceTask.RunOnThreadPool(
+					static state => state.storage.WriteThrough(state.background, state.key, state.data),
+					(storage: this, background, key, data));
 				return;
 			}
 
@@ -221,6 +241,14 @@ namespace Saesentsessis.Persistence.Storage
 			if (_transforms.Length == 0)
 				return await KeepAndWriteInnerAsync(key, data, previousKey, cancellation);
 
+			PatientStorage background = PatientStorage.Over(_inner, cancellation);
+
+			if (background != null)
+				return await PersistenceTask.RunOnThreadPool(
+					static state => state.storage.WriteThrough(state.background, state.key, state.data,
+						state.previousKey),
+					(storage: this, background, key, data, previousKey));
+
 			BufferPair pair = RentPair();
 
 			try
@@ -254,9 +282,11 @@ namespace Saesentsessis.Persistence.Storage
 		{
 			ISynchronousStorage inner = RequireSynchronousInner();
 
-			if (_transforms.Length == 0)
-				return inner.TryRead(key, allocator);
+			return _transforms.Length == 0 ? inner.TryRead(key, allocator) : ReadThrough(inner, key, allocator);
+		}
 
+		private StorageReadResult ReadThrough(ISynchronousStorage inner, string key, Allocator allocator)
+		{
 			StorageReadResult read = inner.TryRead(key, Allocator.Persistent);
 
 			if (read.Found == false)
@@ -286,6 +316,11 @@ namespace Saesentsessis.Persistence.Storage
 				return;
 			}
 
+			WriteThrough(inner, key, data);
+		}
+
+		private void WriteThrough(ISynchronousStorage inner, string key, NativeArray<byte> data)
+		{
 			BufferPair pair = RentPair();
 
 			try
@@ -305,9 +340,13 @@ namespace Saesentsessis.Persistence.Storage
 			StorageKeyOperations.ThrowIfInvalid(this, key, previousKey);
 			ISynchronousStorage inner = RequireSynchronousInner();
 
-			if (_transforms.Length == 0)
-				return inner.WriteKeepingPrevious(key, data, previousKey);
+			return _transforms.Length == 0
+				? inner.WriteKeepingPrevious(key, data, previousKey)
+				: WriteThrough(inner, key, data, previousKey);
+		}
 
+		private bool WriteThrough(ISynchronousStorage inner, string key, NativeArray<byte> data, string previousKey)
+		{
 			BufferPair pair = RentPair();
 
 			try

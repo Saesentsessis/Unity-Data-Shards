@@ -97,7 +97,9 @@ namespace Saesentsessis.Persistence.Tests
 
 			await manager.SaveAsync(Slot, store);
 
-			Assert.AreEqual(12, serializer.SerializeCalls, "Second save must serialize only the two dirty shards.");
+			// The Editor's dirty check serializes the eight clean ones to compare them; nothing else may.
+			int compared = DirtyCheck.IsEnabled ? 8 : 0;
+			Assert.AreEqual(12 + compared, serializer.SerializeCalls, "Second save must serialize only the two dirty shards.");
 			Assert.AreEqual(2, layout.LastBlobCount);
 			CollectionAssert.AreEquivalent(
 				new[] { dirtyA.Identifier, dirtyB.Identifier },
