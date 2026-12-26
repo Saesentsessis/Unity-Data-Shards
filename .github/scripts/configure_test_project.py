@@ -19,8 +19,9 @@
 
 --samples  Copies each named sample from the package's Samples~ folder (the package is found through
            its file: path in Packages/manifest.json) into Assets/Samples/<name>, as importing it in the
-           Package Manager would, so the sample and its tests compile and run. Only samples that need
-           no other package belong here.
+           Package Manager would, so the sample and its tests compile and run. A sample that needs a
+           package listed in SAMPLE_PACKAGES gets it added too (with its OpenUPM scope); samples needing
+           anything else (loose DLLs) don't belong here.
 
 ProjectSettings/ProjectSettings.asset and Packages/manifest.json are written; both are tracked, so
 `git checkout -- <the two files>` undoes that. Imported samples land in Assets/Samples, which is not
@@ -36,6 +37,11 @@ import sys
 
 UNITASK = "com.cysharp.unitask"
 NEWTONSOFT = "com.unity.nuget.newtonsoft-json"
+
+# Packages a sample needs before it compiles: (package, version, OpenUPM scope).
+SAMPLE_PACKAGES = {
+    "Autosave": [("com.saesentsessis.unity-collections-specialized", "0.4.0", "com.saesentsessis")],
+}
 DEFINES_BLOCK = re.compile(r"^  scriptingDefineSymbols:(?: \{\})?[ \t]*\r?\n((?:    [^\r\n]*\r?\n)*)", re.MULTILINE)
 
 
@@ -98,6 +104,26 @@ def add_dependency(project, package, version, needs_scope):
     write(path, updated)
 
 
+def add_openupm_scope(project, scope):
+    """Adds scope to the OpenUPM registry's scopes, unless a scope there already covers it."""
+    path = os.path.join(project, "Packages", "manifest.json")
+    text = read(path)
+    manifest = json.loads(re.sub(r",(\s*[}\]])", r"\1", text))
+
+    registries = [registry for registry in manifest.get("scopedRegistries", [])
+                  if "package.openupm.com" in registry.get("url", "")]
+    if not registries:
+        sys.exit(f"error: {path} has no OpenUPM scoped registry to add {scope} to")
+
+    if any(scope.startswith(existing) for existing in registries[0].get("scopes", [])):
+        return
+
+    # A textual insert after the OpenUPM registry's "scopes": [ , so the rest of the file keeps its formatting.
+    registry_at = text.index("package.openupm.com")
+    bracket = text.index("[", text.index('"scopes"', registry_at)) + 1
+    write(path, text[:bracket] + f'\n        "{scope}",' + text[bracket:])
+
+
 def import_samples(project, names):
     manifest = read(os.path.join(project, "Packages", "manifest.json"))
     match = re.search(r'"com\.saesentsessis\.unity-data-shards"\s*:\s*"file:([^"]+)"', manifest)
@@ -141,6 +167,11 @@ def main():
         add_dependency(arguments.project, NEWTONSOFT, newtonsoft, needs_scope=False)
 
     samples = [part.strip() for part in arguments.samples.split(";") if part.strip()]
+    for sample in samples:
+        for package, version, scope in SAMPLE_PACKAGES.get(sample, []):
+            add_openupm_scope(arguments.project, scope)
+            add_dependency(arguments.project, package, version, needs_scope=True)
+
     if samples:
         import_samples(arguments.project, samples)
 

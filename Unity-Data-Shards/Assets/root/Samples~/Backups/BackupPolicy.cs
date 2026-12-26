@@ -35,6 +35,19 @@ namespace Saesentsessis.Persistence.Samples.Backups
 		/// <summary>The defaults: <c>old</c> kept, 4 automatic backups, the first after 2 hours, then 12 hours apart.</summary>
 		public static BackupPolicy Default => new(true, 4, TimeSpan.FromHours(2), TimeSpan.FromHours(12));
 
+		/// <summary>Whether <paramref name="version"/> is an automatic backup.</summary>
+		public static bool IsAutoBackup(string version)
+			=> SlotVersionNames.TryParseBackup(version.AsSpan(), out var tag, out _) && tag.SequenceEqual(AutoTag.AsSpan());
+
+		private static int ToWholeSeconds(TimeSpan time)
+			=> (int)((time.Ticks + TimeSpan.TicksPerSecond - 1) / TimeSpan.TicksPerSecond);
+
+		private static void ThrowIfOutOfRange(TimeSpan time, string parameter)
+		{
+			if (time < TimeSpan.Zero || time.Ticks > int.MaxValue * TimeSpan.TicksPerSecond)
+				throw new ArgumentOutOfRangeException(parameter, $"The interval must be 0 to {int.MaxValue} seconds.");
+		}
+
 		[Tooltip("Keep the save before the last one as 'old'. Free with FileStorage; a copy elsewhere.")]
 		[SerializeField] private bool keepPrevious;
 
@@ -42,27 +55,28 @@ namespace Saesentsessis.Persistence.Samples.Backups
 		[SerializeField, Min(0)] private int maxAutoBackups;
 
 		[Tooltip("A backup is made when the newest is at least this old, in seconds (default: 7200).")]
-		[SerializeField, Min(0)] private float firstBackupAfterSeconds;
+		[SerializeField, Min(0)] private int firstBackupAfterSeconds;
 
 		[Tooltip("Older backups are kept at least this far apart, in seconds (default: 43200).")]
-		[SerializeField, Min(0)] private float backupIntervalSeconds;
+		[SerializeField, Min(0)] private int backupIntervalSeconds;
 
 		[Tooltip("Keep a live save that failed to load as a 'damaged' backup when a backup replaces it.")]
 		[SerializeField] private bool keepDamaged;
 
+		/// <param name="firstBackupAfter">Stored in whole seconds, like the interval; a fraction counts as one more.</param>
 		public BackupPolicy(bool keepPrevious, int maxAutoBackups, TimeSpan firstBackupAfter, TimeSpan backupInterval,
 			bool keepDamaged = true)
 		{
 			if (maxAutoBackups < 0)
 				throw new ArgumentOutOfRangeException(nameof(maxAutoBackups));
 
-			if (firstBackupAfter < TimeSpan.Zero || backupInterval < TimeSpan.Zero)
-				throw new ArgumentOutOfRangeException(nameof(firstBackupAfter), "Intervals can't be negative.");
+			ThrowIfOutOfRange(firstBackupAfter, nameof(firstBackupAfter));
+			ThrowIfOutOfRange(backupInterval, nameof(backupInterval));
 
 			this.keepPrevious = keepPrevious;
 			this.maxAutoBackups = maxAutoBackups;
-			firstBackupAfterSeconds = (float)firstBackupAfter.TotalSeconds;
-			backupIntervalSeconds = (float)backupInterval.TotalSeconds;
+			firstBackupAfterSeconds = ToWholeSeconds(firstBackupAfter);
+			backupIntervalSeconds = ToWholeSeconds(backupInterval);
 			this.keepDamaged = keepDamaged;
 		}
 
@@ -70,14 +84,10 @@ namespace Saesentsessis.Persistence.Samples.Backups
 
 		public int MaxAutoBackups => Math.Max(0, maxAutoBackups);
 
-		public TimeSpan FirstBackupAfter => TimeSpan.FromSeconds(Math.Max(0f, firstBackupAfterSeconds));
+		public TimeSpan FirstBackupAfter => new(0, 0, Math.Max(0, firstBackupAfterSeconds));
 
-		public TimeSpan BackupInterval => TimeSpan.FromSeconds(Math.Max(0f, backupIntervalSeconds));
+		public TimeSpan BackupInterval => new(0, 0, Math.Max(0, backupIntervalSeconds));
 
 		public bool KeepDamaged => keepDamaged;
-
-		/// <summary>Whether <paramref name="version"/> is an automatic backup.</summary>
-		public static bool IsAutoBackup(string version)
-			=> SlotVersionNames.TryParseBackup(version.AsSpan(), out var tag, out _) && tag.SequenceEqual(AutoTag.AsSpan());
 	}
 }

@@ -125,10 +125,11 @@ jobs:
           UNITASK_VERSION: ${{ inputs.unitaskVersion }}
           NEWTONSOFT_VERSION: ${{ inputs.newtonsoftVersion }}
         run: |
-          # The Backups sample needs no other package, so its tests run in every variant.
+          # The Backups sample needs no other package and Autosave only Collections.Specialized (the script adds
+          # it), so both samples' tests run in every variant.
           python3 .github/scripts/configure_test_project.py "$PROJECT_PATH" \
             --defines "$DEFINES" --unitask "$UNITASK_VERSION" --newtonsoft "$NEWTONSOFT_VERSION" \
-            --samples "Backups"
+            --samples "Backups;Autosave"
           git --no-pager diff --stat -- "$PROJECT_PATH"
 
       # --------------------------------------------------------------------- #

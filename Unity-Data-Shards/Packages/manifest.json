@@ -1,5 +1,6 @@
 {
   "dependencies": {
+    "com.saesentsessis.unity-collections-specialized": "0.4.0",
     "com.github-glitchenzo.nugetforunity": "https://github.com/GlitchEnzo/NuGetForUnity.git?path=/src/NuGetForUnity",
     "com.unity.burst": "1.8.30",
     "com.unity.collections": "2.6.8",
@@ -46,7 +47,8 @@
       "name": "package.openupm.com",
       "url": "https://package.openupm.com",
       "scopes": [
-        "com.cysharp.unitask"
+        "com.cysharp.unitask",
+        "com.saesentsessis"
       ]
     }
   ]

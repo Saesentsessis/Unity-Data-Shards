@@ -1,0 +1,38 @@
+{
+    "name": "Saesentsessis.Persistence.Samples.Autosave.Tests",
+    "rootNamespace": "Saesentsessis.Persistence.Samples.Autosave.Tests",
+    "references": [
+        "UnityEngine.TestRunner",
+        "Saesentsessis.Persistence.Runtime",
+        "Saesentsessis.Persistence.Samples.Autosave",
+        "Saesentsessis.Collections",
+        "UniTask",
+        "Unity.Collections",
+        "Unity.Mathematics"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": true,
+    "precompiledReferences": [
+        "nunit.framework.dll"
+    ],
+    "autoReferenced": false,
+    "defineConstraints": [
+        "UNITY_INCLUDE_TESTS",
+        "PERSISTENCE_HAS_COLLECTIONS_SPECIALIZED"
+    ],
+    "versionDefines": [
+        {
+            "name": "com.cysharp.unitask",
+            "expression": "2.0.0",
+            "define": "PERSISTENCE_HAS_UNITASK"
+        },
+        {
+            "name": "com.saesentsessis.unity-collections-specialized",
+            "expression": "0.4.0",
+            "define": "PERSISTENCE_HAS_COLLECTIONS_SPECIALIZED"
+        }
+    ],
+    "noEngineReferences": false
+}
