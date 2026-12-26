@@ -44,6 +44,9 @@ namespace Saesentsessis.Persistence.Samples.Autosave
 			_limit = limit;
 		}
 
+		/// <summary>Whether there is nothing to delete, as far as it is known without listing the slot.</summary>
+		public bool IsWithinLimit => _limit == 0 || (_isListed && _names.Count <= _limit);
+
 		/// <summary>
 		/// The name to keep the save under that the next autosave replaces; null when none are kept. Always later
 		/// than the newest one: names hold whole seconds, and two autosaves within one would share a name.
@@ -93,6 +96,24 @@ namespace Saesentsessis.Persistence.Samples.Autosave
 			{
 				ListPool<SlotVersionInfo>.Release(versions);
 			}
+		}
+
+		/// <summary>Lists the slot's versions if they aren't yet, and deletes those past the limit. Never throws.</summary>
+		public async TaskType CleanUpAsync()
+		{
+			try
+			{
+				await EnsureListedAsync(CancellationToken.None);
+			}
+			catch (Exception exception)
+			{
+				Debug.LogWarning(
+					$"[AutoSaver] Listing the old autosaves of '{_slot}' failed; it is tried again with the next " +
+					$"autosave. {exception.GetType().Name}: {exception.Message}");
+				return;
+			}
+
+			await PruneAsync();
 		}
 
 		/// <summary>

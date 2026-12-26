@@ -20,7 +20,7 @@ namespace Saesentsessis.Persistence.Samples.Autosave.Tests
 {
 	/// <summary>
 	/// An in-memory storage that lists its keys, saves immediately when told to, can fail writes and deletes, and
-	/// can hold async writes until released.
+	/// can hold async writes and deletes until released.
 	/// </summary>
 	internal sealed class InMemoryStorage : IStorage, IListableStorage, ISynchronousStorage
 	{
@@ -31,6 +31,15 @@ namespace Saesentsessis.Persistence.Samples.Autosave.Tests
 
 		/// <summary>While true, async writes wait.</summary>
 		public bool Hold;
+
+		/// <summary>While true, async deletes wait.</summary>
+		public bool HoldDeletes;
+
+		/// <summary>The async deletes that wait now.</summary>
+		public int WaitingDeletes;
+
+		/// <summary>How often its keys were listed.</summary>
+		public int Listings;
 
 		public bool SupportsSynchronous { get; set; }
 
@@ -53,10 +62,24 @@ namespace Saesentsessis.Persistence.Samples.Autosave.Tests
 		public BoolTask ExistsAsync(string key, CancellationToken cancellation = default)
 			=> PersistenceTask.FromResult(_data.ContainsKey(key));
 
-		public TaskType DeleteAsync(string key, CancellationToken cancellation = default)
+		public async TaskType DeleteAsync(string key, CancellationToken cancellation = default)
 		{
+			WaitingDeletes++;
+
+			try
+			{
+				while (HoldDeletes)
+				{
+					cancellation.ThrowIfCancellationRequested();
+					await PersistenceTask.Yield();
+				}
+			}
+			finally
+			{
+				WaitingDeletes--;
+			}
+
 			Delete(key);
-			return PersistenceTask.CompletedTask;
 		}
 
 		public IntTask PopulateAsync(IList<StorageKeyInfo> destination, CancellationToken cancellation = default)
@@ -99,6 +122,8 @@ namespace Saesentsessis.Persistence.Samples.Autosave.Tests
 
 		public int Populate(IList<StorageKeyInfo> destination)
 		{
+			Listings++;
+
 			foreach (KeyValuePair<string, byte[]> pair in _data)
 				destination.Add(new StorageKeyInfo(pair.Key, pair.Value.Length));
 

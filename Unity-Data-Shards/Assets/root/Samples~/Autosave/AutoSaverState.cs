@@ -26,7 +26,7 @@ namespace Saesentsessis.Persistence.Samples.Autosave
 		/// <summary>Triggers with at least one blocker: <see cref="Blocks"/> as a mask.</summary>
 		public AutoSaveTriggers Blocked;    //  1 B
 
-		/// <summary>Triggers that fired during the autosave in progress; they run together after it.</summary>
+		/// <summary>Triggers that fired while the saver was busy; they run together after it.</summary>
 		public AutoSaveTriggers Queued;     //  1 B
 
 		public AutoSaverFlags Flags;        //  1 B
@@ -35,6 +35,9 @@ namespace Saesentsessis.Persistence.Samples.Autosave
 		public readonly AutoSaveTriggers Free => Enabled & ~Blocked;
 
 		public readonly bool IsSaving => (Flags & AutoSaverFlags.Saving) != 0;
+
+		/// <summary>Whether it uses the manager: an autosave now would overlap.</summary>
+		public readonly bool IsBusy => Flags != AutoSaverFlags.None;
 
 		public readonly bool IsTicking => TickIndex != NotTicking;
 

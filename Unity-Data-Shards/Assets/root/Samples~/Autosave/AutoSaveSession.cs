@@ -71,7 +71,7 @@ namespace Saesentsessis.Persistence.Samples.Autosave
 			_versions = new AutoSaveVersionRing(manager, Slot, settings.Tag, settings.MaxAutosaves - 1);
 		}
 
-		private bool IsSaving => _isDetached == false && State.IsSaving;
+		private bool IsBusy => _isDetached == false && State.IsBusy;
 
 		private ref AutoSaverState State => ref AutoSaveRuntime.StateOf(_saver);
 
@@ -83,7 +83,7 @@ namespace Saesentsessis.Persistence.Samples.Autosave
 		/// </summary>
 		public void Detach()
 		{
-			bool isSaving = IsSaving;
+			bool isSaving = _isDetached == false && State.IsSaving;
 			_isDetached = true;
 			Completed = null;
 			Failed = null;
@@ -97,7 +97,7 @@ namespace Saesentsessis.Persistence.Samples.Autosave
 		{
 			ref AutoSaverState state = ref State;
 
-			if (state.IsSaving)
+			if (state.IsBusy)
 				state.Queued |= triggers;
 			else
 				RunTriggered(triggers);
@@ -110,7 +110,7 @@ namespace Saesentsessis.Persistence.Samples.Autosave
 		/// </returns>
 		public bool TryRunImmediately(AutoSaveTriggers trigger)
 		{
-			if (_manager.SupportsImmediateSave == false || IsSaving)
+			if (_manager.SupportsImmediateSave == false || IsBusy)
 				return false;
 
 			SaveResult result;
@@ -135,9 +135,29 @@ namespace Saesentsessis.Persistence.Samples.Autosave
 				return true;
 			}
 
-			// Versions past the limit go after the next async autosave: deleting them has no immediate form.
+			// Versions past the limit go with the next clean-up or async autosave: deleting has no immediate form.
 			Complete(trigger, result, keptAs);
 			return true;
+		}
+
+		/// <summary>
+		/// Deletes the autosaves past the limit that immediate autosaves left behind, also those of earlier sessions:
+		/// a mobile game that is only ever paused and then ended by the OS has no async autosave that would do it.
+		/// </summary>
+		public async void CleanUp()
+		{
+			// An async autosave deletes them itself, and a manager without immediate ones makes no others.
+			if (IsBusy || _manager.SupportsImmediateSave == false || _versions.IsWithinLimit)
+				return;
+
+			State.Flags |= AutoSaverFlags.CleaningUp;
+			await _versions.CleanUpAsync();
+
+			if (_isDetached)
+				return;
+
+			State.Flags &= ~AutoSaverFlags.CleaningUp;
+			StartQueued();
 		}
 
 		/// <summary>Autosaves after the one in progress, if any, and throws a failure besides raising it.</summary>
@@ -150,7 +170,7 @@ namespace Saesentsessis.Persistence.Samples.Autosave
 		private async TaskType WaitUntilIdleAsync(CancellationToken cancellation)
 		{
 			// A frame at a time: explicit saves are rare, and rarely meet an autosave.
-			while (IsSaving)
+			while (IsBusy)
 			{
 				cancellation.ThrowIfCancellationRequested();
 				await PersistenceTask.Yield();
@@ -237,7 +257,7 @@ namespace Saesentsessis.Persistence.Samples.Autosave
 		// After the event, whose handler may have disposed the saver or started a save (which ends here again).
 		private void StartQueued()
 		{
-			if (_isDetached || State.IsSaving)
+			if (_isDetached || State.IsBusy)
 				return;
 
 			ref AutoSaverState state = ref State;

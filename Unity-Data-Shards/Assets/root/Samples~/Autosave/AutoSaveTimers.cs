@@ -10,14 +10,21 @@ namespace Saesentsessis.Persistence.Samples.Autosave
 	/// </summary>
 	internal struct AutoSaveTimers : IDisposable
 	{
+		/// <summary>How long after <see cref="ScheduleCleanUp"/> it is due: past the game's own loading then.</summary>
+		public static readonly TimeSpan CleanUpDelay = new(0, 0, 5);
+
 		private const int DueCapacity = 4;
 
 		private UnsafeList<AutoSaver> _ticking;
+
+		// Zero while none is scheduled.
+		private TimeSpan _untilCleanUp;
 		private bool _skipsNext;
 
 		public AutoSaveTimers(int capacity)
 		{
 			_ticking = new UnsafeList<AutoSaver>(capacity, Allocator.Persistent);
+			_untilCleanUp = TimeSpan.Zero;
 			_skipsNext = false;
 		}
 
@@ -53,16 +60,27 @@ namespace Saesentsessis.Persistence.Samples.Autosave
 		/// </summary>
 		public void SkipNext() => _skipsNext = true;
 
+		/// <summary>Makes a clean-up of every saver due in <see cref="CleanUpDelay"/>, counted from now.</summary>
+		public void ScheduleCleanUp() => _untilCleanUp = CleanUpDelay;
+
 		/// <summary>Advances every running timer, and starts the due ones again from zero.</summary>
 		/// <param name="due">The savers whose interval passed; temp memory, not created when there are none.</param>
-		public void Advance(TimeSpan delta, ref SaverTable savers, out UnsafeList<AutoSaver> due)
+		/// <param name="isCleanUpDue">Whether the scheduled clean-up is due, once.</param>
+		public void Advance(TimeSpan delta, ref SaverTable savers, out UnsafeList<AutoSaver> due, out bool isCleanUpDue)
 		{
 			due = default;
+			isCleanUpDue = false;
 
 			if (_skipsNext)
 			{
 				_skipsNext = false;
 				return;
+			}
+
+			if (_untilCleanUp > TimeSpan.Zero)
+			{
+				_untilCleanUp -= delta;
+				isCleanUpDue = _untilCleanUp <= TimeSpan.Zero;
 			}
 
 			for (int i = 0; i < _ticking.Length; i++)
@@ -86,6 +104,7 @@ namespace Saesentsessis.Persistence.Samples.Autosave
 		public void Clear()
 		{
 			_ticking.Clear();
+			_untilCleanUp = TimeSpan.Zero;
 			_skipsNext = false;
 		}
 

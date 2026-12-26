@@ -105,8 +105,9 @@ ends.
 
 - **`FileStorage`:** keeping the previous autosave is a rename, and `MultiFileSaveLayout` versions share shard files,
   so an autosave writes what changed. Cloud Save and PlayerPrefs copy the previous save for each kept version.
-- The slot's versions are listed once per saver, on its first async autosave. An immediate one deletes no old versions;
-  the next async one catches up.
+- The slot's versions are listed once per saver, on its first async autosave or clean-up. An immediate autosave deletes
+  no old versions. The next async one does, and so does a clean-up 5 seconds after a saver is created and after each
+  resume, so short mobile sessions don't pile them up. It runs only where the manager saves immediately.
 - Saving the same shard list to another slot (a manual save) makes the next autosave with `MultiFileSaveLayout` write
   every shard: the other save cleared flags the autosave slot hasn't received.
 - Main thread only. Nothing is allocated per frame; an autosave allocates its version name. An `AutoSaver` is 8 bytes,

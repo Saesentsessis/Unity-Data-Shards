@@ -80,6 +80,7 @@ namespace Saesentsessis.Persistence.Samples.Autosave
 			if (state.Fires(AutoSaveTriggers.Interval))
 				_timers.Start(ref _savers.StateOf(saver), saver);
 
+			_timers.ScheduleCleanUp();
 			return saver;
 		}
 
@@ -177,13 +178,19 @@ namespace Saesentsessis.Persistence.Samples.Autosave
 		/// <summary>Advances the timers. The PlayerLoop calls it once a frame; tests call it directly.</summary>
 		internal static void Tick(TimeSpan delta)
 		{
-			_timers.Advance(delta, ref _savers, out UnsafeList<AutoSaver> due);
+			_timers.Advance(delta, ref _savers, out UnsafeList<AutoSaver> due, out bool isCleanUpDue);
 
 			for (int i = 0; i < due.Length; i++)
 				if (Fires(due[i], AutoSaveTriggers.Interval))
 					_savers.SessionOf(due[i]).Request(AutoSaveTriggers.Interval);
 
 			due.Dispose();
+
+			if (isCleanUpDue == false)
+				return;
+
+			for (int i = 0; i < _savers.Length; i++)
+				_savers.SessionOf(_savers.At(i)).CleanUp();
 		}
 
 		internal static void NotifyPaused(bool paused)
@@ -192,7 +199,10 @@ namespace Saesentsessis.Persistence.Samples.Autosave
 			_timers.SkipNext();
 
 			if (paused == false)
+			{
+				_timers.ScheduleCleanUp();
 				return;
+			}
 
 			UnsafeList<AutoSaver> firing = CollectFiring(AutoSaveTriggers.Pause);
 
