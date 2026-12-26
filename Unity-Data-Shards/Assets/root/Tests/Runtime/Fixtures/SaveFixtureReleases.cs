@@ -9,3 +9,4 @@ using Saesentsessis.Persistence.Tests.Fixtures;
 [assembly: SaveFixtureRelease("0.6.0")]
 [assembly: SaveFixtureRelease("0.7.0")]
 [assembly: SaveFixtureRelease("0.7.1")]
+[assembly: SaveFixtureRelease("0.8.0")]

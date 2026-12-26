@@ -4,6 +4,14 @@ Known issues and ideas not scheduled for a release yet. Newest first.
 
 ## Issues
 
+### Native file operations on iOS (deferred by the user 2026-12-26, maybe 0.8.1)
+
+- **State:** `ShimFileOperations` with `PersistenceFileIO.c` compiles for iOS and passes on WebGL and, as a .NET program, on a
+  Mac. It has never run on an iPhone, so iOS players use `System.IO` unless `PERSISTENCE_NATIVE_IOS_FILES` is defined.
+- **To do:** run the test app from the private checks repository (`ios.yml`) on an iPhone. It passes when the screen says
+  "All test(s) succeeded" and "file operations: ShimFileOperations". Then remove the define from `PlatformFileOperations`, `FileStorage.md`
+  and mention it in the CHANGELOG. Waiting for a working cable.
+
 ### Style pass over the older package code (deferred by the user 2026-12-12)
 
 - **Done:** the code written for 0.8.0's immediate saves, leftovers and native file operations follows

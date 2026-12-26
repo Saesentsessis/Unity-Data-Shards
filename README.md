@@ -99,7 +99,7 @@ Backups sample adds timed automatic backups and a load that restores the newest 
 - **Save Demo sample:** a scene with a tiny game and its save menu: save under any name, load, undo a save, delete,
 and list saves with a summary. The place to start.
 - **Autosave sample:** saves on a timer, on pause, focus loss and quit, keeps the last few autosaves as
-versions of one slot, and lets the game block triggers while it mustn't be saved (a cutscene, a fight), with a
+versions of one slot, and lets the game block triggers while it must not be saved (a cutscene, a fight), with a
 window that shows who blocks what. Needs `com.saesentsessis.unity-collections-specialized`.
 
 ## Key Types
@@ -277,7 +277,7 @@ Or manually add the scoped registry to your `Packages/manifest.json`:
 ```json
 {
   "dependencies": {
-    "com.saesentsessis.unity-data-shards": "0.7.1"
+    "com.saesentsessis.unity-data-shards": "0.8.0"
   },
   "scopedRegistries": [
     {
@@ -297,7 +297,7 @@ allocates less, and they usually end a frame sooner:
 ```json
 {
   "dependencies": {
-    "com.saesentsessis.unity-data-shards": "0.7.1",
+    "com.saesentsessis.unity-data-shards": "0.8.0",
     "com.cysharp.unitask": "2.0.0"
   },
   "scopedRegistries": [
@@ -316,7 +316,7 @@ allocates less, and they usually end a frame sooner:
 ### Method 2: Unity package installer
 
 1. Download the latest `.unitypackage` from [GitHub Releases page](https://github.com/Saesentsessis/Unity-Data-Shards/releases).
-   - _Direct Link:_ [Unity-Data-Shards-Installer.unitypackage](https://github.com/Saesentsessis/Unity-Data-Shards/releases/download/0.7.1/Unity-Data-Shards-Installer.unitypackage)
+   - _Direct Link:_ [Unity-Data-Shards-Installer.unitypackage](https://github.com/Saesentsessis/Unity-Data-Shards/releases/download/0.8.0/Unity-Data-Shards-Installer.unitypackage)
 2. Import the downloaded package into your Unity project.
 3. The installer will automatically configure OpenUPM in your `manifest.json` file and install the package dependencies.
 
@@ -332,7 +332,7 @@ allocates less, and they usually end a frame sooner:
 You can specify exact release version of this package like this:
 
 ```
-https://github.com/Saesentsessis/Unity-Data-Shards.git?path=Unity-Data-Shards/Assets/root#0.7.1
+https://github.com/Saesentsessis/Unity-Data-Shards.git?path=Unity-Data-Shards/Assets/root#0.8.0
 ```
 
 You can repeat all steps for the optional dependency repository:

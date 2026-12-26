@@ -83,11 +83,11 @@ throws and raises nothing.
 `saver.Block(triggers, reason)` returns an `AutoSaveBlocker`; dispose it to release. It carries its saver, so whoever
 holds it needs nothing else. Disposing twice, or after the saver, does nothing.
 
-**Window/Saesentsessis/Persistence/Autosave** lists every saver in play mode, when its timer saves next, and for each
-trigger who blocks it: the reason and the calling member, file and line (click it to open the code). Those are recorded
-in the Editor and under `ENABLE_PERSISTENCE_INTEGRITY_CHECKS`; a player without the define keeps only the blockers
-themselves. In the Editor, blockers of live savers that were never released are reported as warnings when play mode
-ends.
+**Window/Saesentsessis/Persistence/Autosave** lists every saver in play mode, when its timer saves next, how many of its
+triggers are on and blocked, and, unfolded, who blocks each: the reason and the calling member, file and line (click it
+to open the code). Those are recorded in the Editor and under `ENABLE_PERSISTENCE_INTEGRITY_CHECKS`; a player without
+the define keeps only the blockers themselves. In the Editor, blockers of live savers that were never released are
+reported as warnings when play mode ends.
 
 ## Settings
 

@@ -5,7 +5,8 @@
         "Saesentsessis.Persistence.Runtime",
         "Saesentsessis.Persistence.Samples.Autosave",
         "Saesentsessis.Collections",
-        "Unity.Collections"
+        "Unity.Collections",
+        "Unity.Mathematics"
     ],
     "includePlatforms": [
         "Editor"
