@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using System.Threading;
 using NUnit.Framework;
 using Saesentsessis.Persistence.Threading;
@@ -300,10 +301,11 @@ namespace Saesentsessis.Persistence.Tests
 		});
 
 		[UnityTest, Timeout(10000)]
-		public IEnumerator StorageGate_DifferentResources_DoNotBlockEachOther() => AsyncTest.Run(async () =>
+		public IEnumerator StorageGate_ResourcesOnDifferentStripes_DoNotBlockEachOther() => AsyncTest.Run(async () =>
 		{
-			var first = StorageGate.Get(UniqueKey());
-			var second = StorageGate.Get(UniqueKey());
+			var (firstKey, secondKey) = KeysOnStripes(sameStripe: false);
+			var first = StorageGate.Get(firstKey);
+			var second = StorageGate.Get(secondKey);
 
 			await first.EnterAsync();
 			var other = second.EnterAsync();
@@ -450,16 +452,17 @@ namespace Saesentsessis.Persistence.Tests
 		#region StorageGate reset (what leaving play mode does)
 
 		[Test]
-		public void StorageGateReset_ForgetsEveryGate()
+		public void StorageGateReset_ReleasesEveryHeldGate()
 		{
-			StorageGate.Get(UniqueKey());
-			StorageGate.Get(UniqueKey());
-			Assert.GreaterOrEqual(StorageGate.TrackedResources, 2);
+			var (first, second) = KeysOnStripes(sameStripe: false);
+			StorageGate.Get(first).Enter();
+			StorageGate.Get(second).Enter();
+			Assert.IsTrue(StorageGate.IsHeld(first) && StorageGate.IsHeld(second));
 
 			StorageGate.Reset();
 
-			Assert.AreEqual(0, StorageGate.TrackedResources,
-				"Without a domain reload the table would otherwise grow for the whole editor session.");
+			Assert.IsFalse(StorageGate.IsHeld(first) || StorageGate.IsHeld(second),
+				"Gates held by operations that never finished must not block the next session.");
 		}
 
 		[UnityTest, Timeout(10000)]
@@ -521,6 +524,73 @@ namespace Saesentsessis.Persistence.Tests
 			await waiting;
 			StorageGate.Get(resource).Exit();
 		});
+
+		[Test]
+		public void StorageGate_AnyNumberOfResources_ShareAFixedSetOfGates()
+		{
+			var gates = new HashSet<object>();
+
+			// What copy-on-write keys produce: a new resource name for every rewritten shard.
+			for (var i = 0; i < 10000; i++)
+				gates.Add(StorageGate.Get("C:/Saves/slot/" + i.ToString("x32") + "-0000000" + (i % 10)).Gate);
+
+			Assert.LessOrEqual(gates.Count, StorageGate.StripeCount, "The number of gates doesn't grow with the resources.");
+			Assert.Greater(gates.Count, StorageGate.StripeCount / 2, "Resources spread over the stripes.");
+		}
+
+		[UnityTest, Timeout(10000)]
+		public IEnumerator StorageGate_PairOnOneStripe_IsEnteredOnce() => AsyncTest.Run(async () =>
+		{
+			var (first, second) = KeysOnStripes(sameStripe: true);
+
+			// Entering one semaphore twice would wait for itself forever.
+			var gates = StorageGate.EnterPair(first, second);
+			Assert.IsTrue(StorageGate.IsHeld(first));
+
+			gates.Exit();
+			Assert.IsFalse(StorageGate.IsHeld(first), "Exiting the pair released the stripe once, as it was entered once.");
+
+			var asyncGates = await StorageGate.EnterPairAsync(first, second);
+			asyncGates.Exit();
+			Assert.IsFalse(StorageGate.IsHeld(first));
+		});
+
+		[UnityTest, Timeout(20000)]
+		public IEnumerator StorageGate_PairsInOppositeOrder_DoNotDeadlock() => AsyncTest.Run(async () =>
+		{
+			var (first, second) = KeysOnStripes(sameStripe: false);
+
+			// One pair entered as (first, second), the other as (second, first), over and over on two pool
+			// threads. Without a fixed order each would end up holding one gate and waiting for the other.
+			var forward = System.Threading.Tasks.Task.Run(() => EnterRepeatedly(first, second));
+			var backward = System.Threading.Tasks.Task.Run(() => EnterRepeatedly(second, first));
+
+			while ((forward.IsCompleted && backward.IsCompleted) == false)
+				await PersistenceTask.Yield();
+
+			Assert.IsTrue(forward.IsCompletedSuccessfully && backward.IsCompletedSuccessfully);
+			Assert.IsFalse(StorageGate.IsHeld(first) || StorageGate.IsHeld(second));
+		});
+
+		private static void EnterRepeatedly(string first, string second)
+		{
+			for (var i = 0; i < 2000; i++)
+				StorageGate.EnterPair(first, second).Exit();
+		}
+
+		/// <summary>Two fresh resource names on the same stripe, or on different ones.</summary>
+		private static (string First, string Second) KeysOnStripes(bool sameStripe)
+		{
+			var first = UniqueKey();
+
+			while (true)
+			{
+				var second = UniqueKey();
+
+				if ((StorageGate.StripeOf(first) == StorageGate.StripeOf(second)) == sameStripe)
+					return (first, second);
+			}
+		}
 
 		#endregion
 

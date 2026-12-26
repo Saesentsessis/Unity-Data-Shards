@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Threading;
 using Saesentsessis.Persistence.Attributes;
 using Saesentsessis.Persistence.Configuration.Layout;
@@ -676,7 +677,8 @@ namespace Saesentsessis.Persistence.Editor.SaveViewer
 			"Written (UTC)",
 			"Shards",
 			"Distinct types",
-			"Checksum"
+			"Checksum",
+			"Metadata file"
 		};
 
 		private static readonly int HeaderFieldCount = HeaderFieldNames.Length;
@@ -701,13 +703,13 @@ namespace Saesentsessis.Persistence.Editor.SaveViewer
 				_rows[i] = new SlotRow(
 					slot.Slot,
 					FormatBytes(slot.TotalBytes),
-					slot.KeyCount == 1 ? "1 key" : slot.KeyCount + " keys",
+					slot.KeyCount == 1 ? "1 key" : WithSuffix(slot.KeyCount, " keys"),
 					// A backend with no concept of a write time reports zero rather than lying.
 					slot.HasModifiedTime ? slot.ModifiedUtc.ToLocalTime().ToString("g") : "—");
 			}
 
 			_rowCount = _slots.Count;
-			_slotsCaption = _rowCount == 1 ? "1 slot" : _rowCount + " slots";
+			_slotsCaption = _rowCount == 1 ? "1 slot" : WithSuffix(_rowCount, " slots");
 		}
 
 		private void BuildHeaderValues()
@@ -725,7 +727,8 @@ namespace Saesentsessis.Persistence.Editor.SaveViewer
 
 			_headerValues[2] = _selectedHeader.RecordCount.ToString();
 			_headerValues[3] = _selectedHeader.TypeCount.ToString();
-			_headerValues[4] = "0x" + _selectedHeader.Checksum.ToString("x16");
+			_headerValues[4] = FormatChecksum(_selectedHeader.Checksum);
+			_headerValues[5] = _selectedHeader.MetadataLength > 0 ? FormatBytes(_selectedHeader.MetadataLength) : "none";
 		}
 
 		// Newest first, because "which save is current" is the question a viewer exists to answer;
@@ -737,16 +740,43 @@ namespace Saesentsessis.Persistence.Editor.SaveViewer
 			return byTime != 0 ? byTime : string.CompareOrdinal(left.Slot, right.Slot);
 		};
 
+		// The caption helpers below format the number straight into a stack buffer next to its text and
+		// allocate only the finished string, where "number.ToString() + text" allocated both. Current
+		// culture, as ToString used.
 		private static string FormatBytes(long bytes)
 		{
+			Span<char> buffer = stackalloc char[48];
+			int written;
+
 			if (bytes < 1024)
-				return bytes + " B";
+				bytes.TryFormat(buffer, out written, default, CultureInfo.CurrentCulture);
+			else if (bytes < 1024 * 1024)
+				(bytes / 1024f).TryFormat(buffer, out written, "0.#", CultureInfo.CurrentCulture);
+			else
+				(bytes / (1024f * 1024f)).TryFormat(buffer, out written, "0.##", CultureInfo.CurrentCulture);
 
-			if (bytes < 1024 * 1024)
-				return (bytes / 1024f).ToString("0.#") + " KB";
+			var unit = bytes < 1024 ? " B" : bytes < 1024 * 1024 ? " KB" : " MB";
+			unit.AsSpan().CopyTo(buffer[written..]);
 
-			return (bytes / (1024f * 1024f)).ToString("0.##") + " MB";
+			return new string(buffer[..(written + unit.Length)]);
 		}
+
+		private static string WithSuffix(int value, string suffix)
+		{
+			Span<char> buffer = stackalloc char[16 + suffix.Length];
+			value.TryFormat(buffer, out var written, default, CultureInfo.CurrentCulture);
+			suffix.AsSpan().CopyTo(buffer[written..]);
+
+			return new string(buffer[..(written + suffix.Length)]);
+		}
+
+		private static string FormatChecksum(ulong checksum)
+			=> string.Create(18, checksum, static (span, value) =>
+			{
+				span[0] = '0';
+				span[1] = 'x';
+				value.TryFormat(span[2..], out _, "x16", CultureInfo.InvariantCulture);
+			});
 
 		internal static string DescribeStatus(SaveSlotStatus status)
 		{

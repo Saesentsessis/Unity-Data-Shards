@@ -4,6 +4,48 @@ Known issues and ideas not scheduled for a release yet. Newest first.
 
 ## Issues
 
+### Native file operations on iOS (deferred by the user 2026-12-26, maybe 0.8.1)
+
+- **State:** `ShimFileOperations` with `PersistenceFileIO.c` compiles for iOS and passes on WebGL and, as a .NET program, on a
+  Mac. It has never run on an iPhone, so iOS players use `System.IO` unless `PERSISTENCE_NATIVE_IOS_FILES` is defined.
+- **To do:** run the test app from the private checks repository (`ios.yml`) on an iPhone. It passes when the screen says
+  "All test(s) succeeded" and "file operations: ShimFileOperations". Then remove the define from `PlatformFileOperations`, `FileStorage.md`
+  and mention it in the CHANGELOG. Waiting for a working cable.
+
+### Style pass over the older package code (deferred by the user 2026-12-12)
+
+- **Done:** the code written for 0.8.0's immediate saves, leftovers and native file operations follows
+  `~/.claude/docs/csharp-unity-code-style.md` (2026-12-12).
+- **Open:** the rest of the package: `var` where the type isn't obvious (scalars, `out var`, method results),
+  lines past 120 columns (async test signatures across the whole suite), two-part test names instead of
+  `Subject_Condition_Expectation`, member order in older files (`SaveManager` has methods after its nested types).
+- **Decided (2026-12-26):** the two layout write calls new in 0.8.0 take a `LayoutWrite` struct; `ISaveLayout.WriteAsync`
+  keeps its parameters (released API, custom layouts implement it).
+- **Recommended, the user hasn't said otherwise:** `Populate` keeps throwing `NotSupportedException` when a storage
+  can't list (the released `PopulateAsync` does); `StorageBusyException` stays (a Try/bool result would need a third
+  outcome on every synchronous storage call).
+
+### Struct shards without boxing (raised by the user 2026-12-09; to think through, no design yet)
+
+- **Now:** only classes can be shards. `IDataShard` says implementations must be reference types and `ShardStore`
+  rejects value types (`ShardStore.cs`, `IsValueType`). The whole path is typed for objects: the store holds
+  `IDataShard` references, `ISerializer` takes `Serialize(object value, Type type, ...)` and returns `object` from
+  `Deserialize`, and `ClearDirty()` mutates the shard in place. A struct passed through any of these would be boxed,
+  and a boxed copy's dirty flag or loaded data never reaches the original.
+- **Goal:** save and load structs with no boxing and no other per-shard overhead (no extra allocation, copy or
+  virtual call per shard beyond what a class shard pays), while each keeps its `SerializableGuid` and stays
+  addressable by it like a class shard.
+- **Questions to answer:** where struct shards live (a typed container per struct type, e.g. a native or managed
+  array of `T` plus a GUID index, registered in or beside `ShardStore`); how the serializer reaches them without
+  `object` (a generic `Serialize<T>(in T, IBufferWriter<byte>)` path, with an `unmanaged` fast path that writes the
+  struct's memory straight into the arena); how dirty tracking works without mutating a copy (a dirty bit per
+  element in the container rather than on the struct); how load hands data back (written into the container, not
+  returned as `object`); what migrations and the import pipeline see; how `IsDirty` / `ClearDirty()` and the type
+  table's stored type name map onto a struct; and how the arena's per-shard path (`ShardBlobRange`, capture rule)
+  treats a container of N structs: as N shards, or as one blob.
+- **Constraints:** IL2CPP/AOT (generic paths must be emitted at compile time, no reflection over `T`); envelope and
+  layout formats may change freely before 1.0; class shards must keep working unchanged.
+
 ### Statics under the 6000.5 lifecycle rules (reviewed 2026-12-08; `StorageGate` done, the rest open)
 
 - **Now:** only `StorageGate` carries a statics-cleanup attribute. With domain reload off, every other static lives
@@ -24,8 +66,7 @@ Known issues and ideas not scheduled for a release yet. Newest first.
   `PERSISTENCE_LEGACY_LIFECYCLE` define.
 - **Checked on 6000.7.0b4** (package installed by `file:` path in a clean project): compiles, and the analyzer raised
   **no UAL0010**; it is not established whether it inspects packages at all. It did warn about
-  `[Conditional("DEVELOPMENT_BUILD")]` in `SaveManager.cs` (UAC0009: the directive is deprecated) and
-  `AppDomain.GetAssemblies()` in `SubclassPickerDrawer.cs` (UAC0005: may return unloaded assemblies).
+  `[Conditional("DEVELOPMENT_BUILD")]` in `SaveManager.cs` (UAC0009: the directive is deprecated).
 
 ### Check the two things the Save Viewer work left unverified (2026-12-08, from the 2026-07-30 design notes)
 

@@ -8,8 +8,102 @@ specific allocation site, so a change that invalidates a number should be visibl
 them as an upper bound on what the pipeline *asks for*, not as a measurement of what an allocator
 or the OS actually commits.
 
+Since 0.8.0 the user-facing figures are **measured** (`SavePipelineBenchmark`; the package's `Documentation~/Performance.md`).
+This document keeps the derivation: which allocation causes a cost, and what the floor is.
+
 A section is added per release. Within a section, the axis tables explain *where* the cost comes
 from and the matrix combines them; the matrix is the sum of its axes and nothing else.
+
+---
+
+## [0.8.0]
+
+Measured, not derived: 100 shards of 1 KB, every shard changed, `Task` backend, IL2CPP Windows player (i5-11400F, NVMe).
+"Binary" is the benchmark's own serializer, which allocates nothing, so its rows are the pipeline alone. The matrix in
+0.6.0 lumps native and managed memory together; here they are apart. The full tables, phones, larger saves and compressed
+saves included, are in `Documentation~/Performance.md`. 0.7.0 and 0.7.1 have no section: they left
+the steady state of 0.6.0 as it was.
+
+### What changed
+
+| Change | Effect |
+|---|---|
+| `FileStorage` calls the OS instead of `System.IO` (`PlatformFileOperations`; not on iOS, consoles, UWP) | garbage per file used before: write 10,317 B and read 5,295 B, now 37 B each (the measuring loop's own) |
+| `SystemFileOperations` writes in 80 KB slices | no more array of the save's size per write above 1 MB (8 MB write: 8,392,229 B, now 4,017 B) |
+| `SingleFileSaveLayout` reads into the caller's allocator, the payload is a view | one `P` copy and one `P` buffer less per load |
+| The arena is a `NativeArray` sized to the previous save + 1/16 | up to `P` less native memory held per save |
+| `NewtonsoftJsonSerializer` pools its character buffers | 173 KB of garbage per save, now 163 KB |
+| Multi-file does all its files in one trip to the thread pool | save ~200 frames, now 9-11; load 305, now 2-3 |
+| `TransformStorage` runs its chain in that trip too | ~3.5 ms per 100 KB with Deflate moved off the main thread |
+
+What the new safety costs:
+
+| Feature | Cost |
+|---|---|
+| Envelope v5 | header 64 B (was 32), records 24 B (were 20): `E = 64 + T + 24N`, 432 B more at N = 100 |
+| Copy-on-write shard files | a new key per rewritten shard (~3 KB of garbage per file with its paths), one delete each after the commit, one listing per slot and layout instance |
+| Metadata file, when used | one more small file per save, pinned and written without a copy; without metadata, one delete per slot and session with single-file, nothing with multi-file |
+| `KeepPreviousAs` | `FileStorage`: renames, no extra bytes. Other storages: a read and a write of the save |
+| `verifyWrites`, off by default | one more read per file and native memory of its size (twice both for a copy) |
+
+### What the measurement corrected
+
+| 0.6.0 said | Measured | Why |
+|---|---|---|
+| The arena is `P` | up to twice the save (1,036 KB saved, 2,112 KB held) | `NativeList` rounds its capacity up to a power of two. Fixed: a `NativeArray` of the asked size, sized to the previous save + 1/16 |
+| Newtonsoft has no intermediate, so it ties for cheapest | 173 KB of garbage per save | a character buffer per `JsonTextWriter`, now pooled (163 KB); the rest is Newtonsoft's own work per value |
+| Multi-file's cost is its arena | about 3 KB of garbage per file written | the shard's key and its three path strings, new for every generation |
+| (not covered) | ~200 frames to save and 305 to load 100 shards at 60 FPS | one await per file, each resumed a frame later. Fixed: one trip to the thread pool (9-11 and 2-3 frames) |
+
+### Saves now
+
+| Serializer  | Layout | Storage     | Garbage | Native | Stored |
+|-------------|--------|-------------|---------|--------|--------|
+| Binary      | Single | File        | 2.6 KB  | 96 KB  | 89 KB  |
+| Newtonsoft  | Single | File        | 163 KB  | 112 KB | 104 KB |
+| `UnityJson` | Single | File        | 201 KB  | 120 KB | 103 KB |
+| Binary      | Multi  | File        | 292 KB  | 95 KB  | 88 KB  |
+| Newtonsoft  | Multi  | File        | 452 KB  | 111 KB | 102 KB |
+| `UnityJson` | Multi  | File        | 490 KB  | 116 KB | 101 KB |
+| Binary      | Single | PlayerPrefs | 240 KB  | 96 KB  | 89 KB  |
+| Newtonsoft  | Single | PlayerPrefs | 439 KB  | 112 KB | 104 KB |
+| `UnityJson` | Single | PlayerPrefs | 475 KB  | 120 KB | 103 KB |
+| Binary      | Multi  | PlayerPrefs | 282 KB  | 95 KB  | 88 KB  |
+| Newtonsoft  | Multi  | PlayerPrefs | 482 KB  | 111 KB | 102 KB |
+| `UnityJson` | Multi  | PlayerPrefs | 517 KB  | 116 KB | 101 KB |
+
+**Single-file with a serializer that allocates nothing stays at its floor**: a buffer 8% over the save and 2.6 KB of
+task and closure objects. `UnityJson`'s 2P string shows as measured garbage (198 KB for a 98 KB payload), and PlayerPrefs'
+base64 as 2.7 times the save. `CloudSaveStorage` wasn't measured, and neither were the four buffer-native sample serializers,
+which should sit near the binary rows plus their own work.
+
+### Loads now
+
+The first release with figures for loads. Garbage includes the loaded shards themselves.
+
+| Serializer  | Layout | Storage     | Garbage | Native |
+|-------------|--------|-------------|---------|--------|
+| Binary      | Single | File        | 171 KB  | 92 KB  |
+| Newtonsoft  | Single | File        | 610 KB  | 106 KB |
+| `UnityJson` | Single | File        | 369 KB  | 112 KB |
+| Binary      | Multi  | File        | 183 KB  | 90 KB  |
+| Newtonsoft  | Multi  | File        | 622 KB  | 104 KB |
+| `UnityJson` | Multi  | File        | 382 KB  | 106 KB |
+| Binary      | Single | PlayerPrefs | 406 KB  | 92 KB  |
+| Newtonsoft  | Single | PlayerPrefs | 884 KB  | 106 KB |
+| `UnityJson` | Single | PlayerPrefs | 641 KB  | 112 KB |
+| Binary      | Multi  | PlayerPrefs | 429 KB  | 88 KB  |
+| Newtonsoft  | Multi  | PlayerPrefs | 907 KB  | 102 KB |
+| `UnityJson` | Multi  | PlayerPrefs | 664 KB  | 106 KB |
+
+Single-file copies nothing before deserialization. Multi-file copies each shard file once, into one buffer, and holds about
+twice its figure for that moment; the sampling misses it.
+
+### Outstanding
+
+- Multi-file's arena: it holds every shard it writes, and needs one at a time. Removing it needs layout-driven serialization.
+- Multi-file's ~3 KB of garbage per file written: the key and its path strings.
+- Multi-file loads: the join of the shard files into one buffer.
 
 ---
 

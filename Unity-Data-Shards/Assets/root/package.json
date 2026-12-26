@@ -18,7 +18,7 @@
         "cloud",
         "webgl"
     ],
-    "version": "0.7.1",
+    "version": "0.8.0",
     "unity": "2022.3",
     "documentationUrl": "https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/README.md",
     "changelogUrl": "https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/CHANGELOG.md",
@@ -29,6 +29,21 @@
         "com.unity.burst": "1.8.0"
     },
     "samples": [
+        {
+            "displayName": "Save Demo",
+            "description": "Start here: a scene with a tiny game and its save menu. Save under any name, load, undo a save, delete, and list saves with a summary. Needs no extra package.",
+            "path": "Samples~/Demo"
+        },
+        {
+            "displayName": "Backups",
+            "description": "A save policy on slot versions: the previous save kept as 'old', timed automatic backups, manual backups, and a load that restores the newest version that loads. Needs no extra package.",
+            "path": "Samples~/Backups"
+        },
+        {
+            "displayName": "Autosave",
+            "description": "Autosaves on a timer, on pause, focus loss and quit, keeping the last few as versions of one slot; per-trigger blockers and a window showing who blocks what. Requires com.saesentsessis.unity-collections-specialized 0.4.0.",
+            "path": "Samples~/Autosave"
+        },
         {
             "displayName": "System.Text.Json Serializer",
             "description": "ISerializer backed by System.Text.Json with a zero-alloc SerializableGuid converter. Requires the System.Text.Json DLL.",

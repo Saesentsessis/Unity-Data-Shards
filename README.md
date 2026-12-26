@@ -16,12 +16,12 @@ modeled as a flat set of **shards** — GUID-identified units serialized indepen
 flowing through a zero-copy arena pipeline into pluggable serializers, layouts, and
 storage backends.
 
-One payload-sized allocation per save — the arena — regardless of shard count, plus a bitmask of
+One payload-sized native allocation per save — the arena — regardless of shard count, plus a bitmask of
 the dirty set. Shards are serialized into their final position, so the recommended configuration
 copies the payload zero times on its way to disk. No exact-size buffer contracts. No main-thread
 serialization stalls.
 
-![Logo](resources/images/Logo.png)
+![Logo](https://raw.githubusercontent.com/Saesentsessis/Unity-Data-Shards/main/resources/images/Logo.png)
 
 ## The Problem & The Solution
 
@@ -44,7 +44,7 @@ IDataShard[] ──► ISerializer ──► arena (NativeList<byte> / pooled by
                                    │  + ShardBlobRange[] (id, offset, length)
                                    ▼
                               ISaveLayout  (fills the reservations — no payload copy)
-                                   │  envelope codec v4 + xxHash3 checksum
+                                   │  envelope codec v5 + xxHash3 checksum
                                    ▼
                           [TransformStorage]  (optional compression/encryption chain)
                                    ▼
@@ -54,7 +54,7 @@ IDataShard[] ──► ISerializer ──► arena (NativeList<byte> / pooled by
 ## Core Features
 
 - **Arena Pipeline:** all shard bytes land in one contiguous buffer indexed by
-blittable `(id, offset, length)` ranges. **One** payload-sized allocation per save whatever the
+blittable `(id, offset, length)` ranges. **One** payload-sized native allocation per save whatever the
 shard count — the range array is reused per slot, and layouts reserve their framing inside the
 arena rather than assembling in a buffer of their own. Disposal is a couple of frees instead of one
 per shard.
@@ -68,7 +68,7 @@ Unity APIs — even on exception paths.
 snapshot receive only dirty blobs — plus any shard the layout reports it is *not* already
 holding, so a restored shard or a save-as never commits an envelope over missing files. The
 save envelope is cached per slot and invalidated by a `ShardStore` generation counter.
-- **Integrity by Default:** envelope format v4 is little-endian, fully bounds-checked
+- **Integrity by Default:** envelope format v5 is little-endian, fully bounds-checked
 on read, and gated by an xxHash3-64 checksum over everything past the checksum field
 itself — the version, the magic and both counts are inside the hashed region, so a
 flipped version bit cannot steer the reader to a different decoder. Corruption throws
@@ -92,6 +92,15 @@ reversible `IStorageTransform` chain — zero changes to the manager or layouts.
 Dependency-free `DeflateTransform`, `AesCbcHmacTransform` (AES-256-CBC + HMAC-SHA256,
 encrypt-then-MAC) and `XorTransform` ship in the box; LZ4 and Zstandard are one-file
 samples.
+- **Slot Versions:** a save can keep the previous one as `old`, and any slot can keep dated
+backups, listed, loaded and restored through `SaveManager`. With `FileStorage` keeping the previous
+save is a rename, no extra I/O; multi-file versions share the shard files that didn't change. The
+Backups sample adds timed automatic backups and a load that restores the newest version that loads.
+- **Save Demo sample:** a scene with a tiny game and its save menu: save under any name, load, undo a save, delete,
+and list saves with a summary. The place to start.
+- **Autosave sample:** saves on a timer, on pause, focus loss and quit, keeps the last few autosaves as
+versions of one slot, and lets the game block triggers while it must not be saved (a cutscene, a fight), with a
+window that shows who blocks what. Needs `com.saesentsessis.unity-collections-specialized`.
 
 ## Key Types
 
@@ -113,7 +122,7 @@ until 1.0.
 | Type                   | Purpose                                                                            | Reference                                                                                                                                               |
 |------------------------|------------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `SingleFileSaveLayout` | One checksummed file per slot, written atomically.                                 | [Single File Layout](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/SingleFileSaveLayout.md) |
-| `MultiFileSaveLayout`  | An envelope plus one checksummed file per shard; rewrites only changed shards.     | [Multi File Layout](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/MultiFileSaveLayout.md)   |
+| `MultiFileSaveLayout`  | One checksummed file per shard plus an envelope; changed shards only, atomic.      | [Multi File Layout](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/MultiFileSaveLayout.md)   |
 | `ISaveLayout`          | Writing your own layout: reservations, `IIncrementalSaveLayout`, `ISlotKeyMapper`. | [Custom Layouts](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/CustomLayouts.md)            |
 
 **Storages**
@@ -132,93 +141,118 @@ until 1.0.
 |----------------------|-------------------------------------------------|-------------------------------------|
 | `FileStorage`        | 2 GB arena limit                                | anything: this is the default       |
 | `PlayerPrefsStorage` | ~1.5 KB of save data advised; hard cap on Apple | settings, a slot index, small flags |
-| `CloudSaveStorage`   | 1 GiB per file, **200 files per player**        | cloud sync; see [Quotas](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/CloudSaveStorage.md#quotas) |
+| `CloudSaveStorage`   | 1 GiB per file, **200 files per player**        | cloud sync, **with `SingleFileSaveLayout`**; see [Quotas](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/CloudSaveStorage.md#quotas) |
 
 All three can list their slots for a load-game screen; `PlayerPrefsStorage` only on some platforms and only with a
 postfix set (see [Listing slots](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/PlayerPrefsStorage.md#listing-slots)).
 
 **Data over time**
 
-| Type                  | Purpose                                                                          | Reference                                                                                                                                                 |
-|-----------------------|----------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `MigrationRegistry`   | Upgrades old shard data on load, raw or typed, even after the old class is gone. | [Migrations](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/Migrations.md)                     |
-| `ShardImportPipeline` | Converts saves from another system into shards, once.                            | [Shard Import Pipeline](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/ShardImportPipeline.md) |
+| Type                   | Purpose                                                                          | Reference                                                                                                                                                 |
+|------------------------|----------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `MigrationRegistry`    | Upgrades old shard data on load, raw or typed, even after the old class is gone. | [Migrations](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/Migrations.md)                     |
+| `ShardImportPipeline`  | Converts saves from another system into shards, once.                            | [Shard Import Pipeline](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/ShardImportPipeline.md) |
+| `IVersionedSaveLayout` | Keeps the previous save and backups of a slot; lists, loads and restores them.   | [Slot Versions](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/SlotVersions.md)                |
 
 **Tools**
 
-| Type                 | Purpose                                                                             | Reference                                                                                                                                         |
-|----------------------|-------------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------|
-| `SaveSlotBrowser`    | Lists existing slots and reads their headers without loading them.                  | [Save Slot Browser](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/SaveSlotBrowser.md) |
-| Save Viewer          | Editor window that lists and decodes the slots of any backend.                      | [Save Viewer](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/SaveViewer.md)            |
-| `IStorageDescriptor` | Serializable recipes for storages, transforms and layouts, picked in the Inspector. | [Descriptors](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/Descriptors.md)           |
+| Type                  | Purpose                                                                             | Reference                                                                                                                                         |
+|-----------------------|-------------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------|
+| `SaveSlotBrowser`     | Lists existing slots and reads their headers without loading them.                  | [Save Slot Browser](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/SaveSlotBrowser.md) |
+| Save Viewer           | Editor window that lists and decodes the slots of any backend.                      | [Save Viewer](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/SaveViewer.md)            |
+| `IStorageDescriptor`  | Serializable recipes for storages, transforms and layouts, picked in the Inspector. | [Descriptors](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/Descriptors.md)           |
+| `ISlotMetadataLayout` | An optional file per save, in your own format, read without loading the save.       | [Slot Metadata](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/SlotMetadata.md)        |
+| `SlotName`            | Turns a name a player typed into a slot name that is safe everywhere, and back.     | [Slot Names](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/SlotName.md)               |
 
 How it works inside: [Technical Deep Dive](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/TechnicalDeepDive.md). What each configuration costs:
 [Performance](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/Performance.md).
 
 ## Quick Start
 
-Define a shard — a plain class with a stable identity and (optionally) dirty tracking:
+A piece of save data is a **shard**: a plain class with a stable id. The game has one player, so a constant id is
+enough. Paste both classes into one file named `Game.cs` and put `Game` on an object in a scene:
 
 ```csharp
 using System;
-using Saesentsessis.Persistence.Core;
-using UnityEngine;
-
-[Serializable]
-[ShardSchema(1)]
-public class PlayerShard : IDataShard
-{
-    [SerializeField] private SerializableGuid id;
-    [SerializeField] public int level;
-    [SerializeField] public float health;
-
-    [NonSerialized] private bool _dirty = true;
-
-    public PlayerShard() { }
-    public PlayerShard(Guid guid) => id = guid;
-
-    public SerializableGuid Identifier => id;
-    public bool IsDirty => _dirty;
-    public void ClearDirty() => _dirty = false;
-    public void MarkDirty() => _dirty = true;
-}
-```
-
-Shards must be classes. To save structs, wrap them in one class shard: see
-[Saving structs](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/IDataShard.md#saving-structs).
-
-Wire up a pipeline and save:
-
-```csharp
 using Saesentsessis.Persistence;
+using Saesentsessis.Persistence.Core;
 using Saesentsessis.Persistence.Layout;
 using Saesentsessis.Persistence.Serialization;
 using Saesentsessis.Persistence.Storage;
+using UnityEngine;
 
-var storage = new FileStorage();                    // Application.persistentDataPath
-var layout  = new SingleFileSaveLayout(storage);    // one checksummed file per slot
-var manager = new SaveManager(new UnityJsonSerializer(), layout);
+[Serializable]
+public class PlayerData : IDataShard
+{
+    public static readonly SerializableGuid Id = SerializableGuidExtensions.Compute("player");
 
-var store = new ShardStore();
-store.Add(new PlayerShard(Guid.NewGuid()) { level = 3, health = 87.5f });
+    public int level = 1;
+    public float health = 100f;
 
-await manager.SaveAsync("slot-1", store);
+    public SerializableGuid Identifier => Id;
+}
 
-var loaded = await manager.LoadAsStoreAsync("slot-1");
-loaded.TryGet<PlayerShard>(playerId, out var player);
+public class Game : MonoBehaviour
+{
+    private SaveManager _saves;
+    private ShardStore _store;
+    private PlayerData _player;
+
+    private async void Start()
+    {
+        // JSON, one checksummed file per slot, under Application.persistentDataPath.
+        _saves = new SaveManager(new UnityJsonSerializer(), new SingleFileSaveLayout(new FileStorage()));
+
+        LoadResult result = await _saves.TryLoadAsStoreAsync("slot-1");
+
+        if (result.Status != LoadStatus.NotFound)
+            result.ThrowIfFailed();     // damaged or unreadable: don't start a new game over it
+
+        _store = result.Shards.AsShardStore();
+
+        if (_store.TryGet(PlayerData.Id, out _player) == false)
+            _store.Add(_player = new PlayerData());     // first launch
+    }
+
+    public async void Save()
+    {
+        _player.level++;
+        await _saves.SaveAsync("slot-1", _store);
+    }
+
+    private void OnDestroy() => _saves?.Dispose();
+}
 ```
 
 > [!WARNING]
-> Shards must not be mutated while a save is in flight. With background serialization
-> enabled, shard data is read on a thread-pool thread — a mid-save mutation is a data
-> race, and its dirty flag would be lost by the post-save `ClearDirty` pass.
+> Don't change shards while a save is running: they are read on a background thread, so a change then may be saved half
+> or not at all.
+
+From here:
+
+- **See it in a scene:** import the **Save Demo** sample (Package Manager > Unity Data Shards > Samples): a tiny game
+  with a save menu, whose `GameSaves.cs` is a complete save system to copy.
+- **Many objects of a kind** (enemies, chests): give each shard its own stored id, and add dirty tracking so that
+  `MultiFileSaveLayout` writes only what changed. See [Data Shard](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/IDataShard.md).
+- **Structs** go inside a class shard: [Saving structs](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/IDataShard.md#saving-structs).
+- **When a load fails:** [Loading without exceptions](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/SaveManager.md#loading-without-exceptions).
 
 ## Performance
 
-The cheapest configuration, single-file + `FileStorage` + a serializer that writes through `IBufferWriter<byte>`,
-allocates one buffer the size of the save and copies the payload zero times. `UnityJsonSerializer` costs about 3x
-that, and `PlayerPrefsStorage` adds about 2.67x the save size. Figures for every configuration and how they are
-derived: [Performance](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/Performance.md).
+Measured in an IL2CPP Windows player (i5-11400F, NVMe SSD) with 100 shards of 1 KB, `FileStorage` and the built-in
+`UnityJsonSerializer`:
+
+|                                              | Main thread | Total  | Garbage |
+|----------------------------------------------|-------------|--------|---------|
+| Single-file, save everything                 | 0.14 ms     | 4.3 ms | 201 KB  |
+| Single-file, load                            | 0.06 ms     | 1.2 ms | 369 KB  |
+| Multi-file, save one changed shard           | 0.12 ms     | 3.6 ms | 11 KB   |
+| By hand: `JsonUtility` + `File.WriteAllText` | 5.8 ms      | 5.8 ms | 204 KB  |
+
+The garbage is the serializer's: with one that allocates nothing, a single-file save leaves 2.6 KB, whatever its size.
+Multi-file is slow when everything changes (about 0.12 s for 100 files), so pick the layout by how much of a save
+changes. Every configuration, larger saves and how to repeat the measurement:
+[Performance](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/Performance.md).
 
 ## Requirements
 
@@ -243,7 +277,7 @@ Or manually add the scoped registry to your `Packages/manifest.json`:
 ```json
 {
   "dependencies": {
-    "com.saesentsessis.unity-data-shards": "0.7.1"
+    "com.saesentsessis.unity-data-shards": "0.8.0"
   },
   "scopedRegistries": [
     {
@@ -257,13 +291,13 @@ Or manually add the scoped registry to your `Packages/manifest.json`:
 }
 ```
 
-It is also recommended (but not required) to install a `com.cysharp.unitask` package, as it provides zero-allocation
-awaits workflow inside Unity context:
+It is also recommended (but not required) to install the `com.cysharp.unitask` package: awaiting the package's calls then
+allocates less, and they usually end a frame sooner:
 
 ```json
 {
   "dependencies": {
-    "com.saesentsessis.unity-data-shards": "0.7.1",
+    "com.saesentsessis.unity-data-shards": "0.8.0",
     "com.cysharp.unitask": "2.0.0"
   },
   "scopedRegistries": [
@@ -282,7 +316,7 @@ awaits workflow inside Unity context:
 ### Method 2: Unity package installer
 
 1. Download the latest `.unitypackage` from [GitHub Releases page](https://github.com/Saesentsessis/Unity-Data-Shards/releases).
-   - _Direct Link:_ [Unity-Data-Shards-Installer.unitypackage](https://github.com/Saesentsessis/Unity-Data-Shards/releases/download/0.7.1/Unity-Data-Shards-Installer.unitypackage)
+   - _Direct Link:_ [Unity-Data-Shards-Installer.unitypackage](https://github.com/Saesentsessis/Unity-Data-Shards/releases/download/0.8.0/Unity-Data-Shards-Installer.unitypackage)
 2. Import the downloaded package into your Unity project.
 3. The installer will automatically configure OpenUPM in your `manifest.json` file and install the package dependencies.
 
@@ -298,7 +332,7 @@ awaits workflow inside Unity context:
 You can specify exact release version of this package like this:
 
 ```
-https://github.com/Saesentsessis/Unity-Data-Shards.git?path=Unity-Data-Shards/Assets/root#0.7.1
+https://github.com/Saesentsessis/Unity-Data-Shards.git?path=Unity-Data-Shards/Assets/root#0.8.0
 ```
 
 You can repeat all steps for the optional dependency repository:
@@ -324,7 +358,7 @@ Rough sketches, not commitments — anything here may change shape or not ship a
 - [ ] **Layout-driven serialization.** Invert the manager/layout relationship so a layout pulls one
   shard at a time instead of being handed a full arena. This is what would bring
   `MultiFileSaveLayout` from 47× its theoretical floor down to it — see
-  [docs/performance-assesment.md](docs/performance-assesment.md).
+  [docs/performance-assesment.md](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/docs/performance-assesment.md).
 
 ## Contributing
 
@@ -353,6 +387,9 @@ in the wrong direction.
 This package was inspired by:
 
 - **git-amend** — [Better Save/Load using Data Binding in Unity](https://youtu.be/z1sMhGIgfoo?si=EdouhvjAMAMoth8I)
+- **Valheim** (Iron Gate) — its world backups: the previous save kept as `.old`, plus timed, dated auto backups;
+  the model for [slot versions](https://github.com/Saesentsessis/Unity-Data-Shards/blob/main/Unity-Data-Shards/Assets/root/Documentation~/SlotVersions.md)
+- **Baldur's Gate 3** (Larian Studios) — its rotating ring of autosave slots, each autosave replacing the oldest
 
 ## License
 

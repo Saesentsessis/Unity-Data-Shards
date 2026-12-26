@@ -43,6 +43,11 @@ files by region, a slot split across two backends. To compress or encrypt, use a
 include any space you reserved. The blobs are in the order of the shard list given to `SaveAsync`, which is also the
 order of the envelope's records; in a full snapshot, `ranges[i]` belongs to `envelope.Records[i]`.
 
+**Record generations.** Each envelope record has a `Generation` (format v5, 0.8.0), stored with the envelope and read
+back with it. `SaveManager` leaves it at 0, and [`MultiFileSaveLayout`](MultiFileSaveLayout.md) uses it to name which
+file holds each shard so that a save never overwrites one. The records are read-only outside the package, so a custom
+layout can read a generation but not set one yet; ignore it unless you are reading saves written by multi-file.
+
 **Buffers are borrowed.** `payload` and `ranges` stay valid until the task you return completes. Don't keep them, and
 don't dispose them. `IStorage.WriteAsync` has the same rule, so you can hand it a slice of `payload`
 (`payload.GetSubArray(...)`) and await it without copying.
@@ -56,9 +61,13 @@ read, call `EnvelopeCodec.ValidateChecksum(bytes)` first and `EnvelopeCodec.Read
 slot's header from there without asking the layout.
 
 **Reading.** Return a `SaveLayoutResult(envelope, payload, ranges)` allocated with the `allocator` you're given; the
-caller owns and disposes it. `ranges[i]` must belong to `envelope.Records[i]` (the ids are compared, and a mismatch
+caller owns and disposes it. When the payload already sits inside a buffer you read (the file, say), return
+`SaveLayoutResult(envelope, buffer, payloadOffset, payloadLength, ranges)` instead: the payload is a view into
+`buffer`, nothing is copied, and `Dispose` releases the whole buffer. A range outside `buffer` throws
+`ArgumentOutOfRangeException` in every build (the buffer stays yours then). `ranges[i]` must belong to `envelope.Records[i]` (the ids are compared, and a mismatch
 throws `SaveCorruptedException` with `CorruptedLayout`), and offsets count from the start of the returned payload. The
-shipped layouts throw `InvalidOperationException` when the slot has no save.
+shipped layouts throw `SaveNotFoundException` when the slot has no save; throw it too, or `SaveManager.TryLoadAsync`
+reports `StorageFailed` instead of `NotFound`. Copy `RecoveredFromCrash` from the read of the envelope to the result.
 
 **Treat stored data as untrusted.** Verify checksums before parsing, check every length and offset against the bytes
 you actually have, and throw `SaveCorruptedException` with a reason when something is off. Never index past the data.
@@ -136,7 +145,45 @@ development builds.
   slot means the key is one of the slot's other files.
 
 Single-file maps every key to itself. Multi-file returns the part before the last `/` when the last segment is
-32 hex characters (a shard file), and the whole key otherwise.
+32 hex characters, optionally followed by `-` and 8 more (a shard file and its generation), and the whole key
+otherwise.
+
+### IVersionedSaveLayout
+
+Implement it to support [slot versions](SlotVersions.md): a save that keeps the previous one, and versions read,
+listed, copied, renamed, restored and deleted. Store a version under `SlotVersionNames.BuildKey(slot, version)` in the
+same format as the live save, so every reader of a save reads it too; move and copy keys through
+`StorageKeyOperations`, which uses the storage's `IMovableStorage` when it has one. Your `DeleteAsync` should delete
+the slot's versions, and your `ISlotKeyMapper` should fold version keys into their slot
+(`SlotVersionNames.TryGetVersionKey`).
+
+`WriteKeepingPreviousAsync(LayoutWrite write, ct)` takes the save in one struct: what `WriteAsync` gets (`Slot`,
+`Envelope`, `Payload`, `Ranges`) and `KeepPreviousAs`, the version the previous save becomes. The caller owns the
+arrays, as with `WriteAsync`.
+
+### ISlotMetadataLayout
+
+Implement it to store a save's optional [metadata file](SlotMetadata.md). `SaveManager` calls `CommitMetadataAsync`
+after every save your `WriteAsync` committed: move `SlotVersionNames.MetadataKey(slot)` to `MetadataKey(slot, keptAs)`
+when the previous save was kept, then write the new file there, or remove it when the save has none. Move and copy
+`MetadataKey(slot, version)` along with your versions, and read files back in `ReadMetadataAsync`. The envelope already
+carries the file's hash and length, so a reader can check a file against its save. A failure in `CommitMetadataAsync`
+is logged and reported in `SaveResult`, never thrown to the caller of the save.
+
+### ISynchronousSaveLayout
+
+Implement it so `SaveManager.TrySaveImmediately` works with your layout: `Write(in LayoutWrite write)` writes what
+`WriteAsync` would (or `WriteKeepingPreviousAsync`, when `write.KeepPreviousAs` isn't null), through
+`StorageKeyOperations.AsSynchronous(storage)`, and `CommitMetadata` does what `CommitMetadataAsync` does.
+`SupportsSynchronous` is whether your storage's synchronous members work here. Clean-up that isn't needed for the save
+to be whole may wait for the slot's next save.
+
+### Slot names
+
+`SaveManager` calls `ISaveLayout.ValidateSlot(slot)` on every operation. The default refuses the names
+`SlotVersionNames` reserves for versions and their metadata files (a last segment `old`, `backup_<tag>-<time>`,
+`meta` or `meta_<version>`); override it when your keys
+have shapes of their own a slot name could collide with, and keep calling `SlotVersionNames.ThrowIfReservedSlot`.
 
 ### Managed layouts
 
@@ -160,6 +207,7 @@ needs a header copies the payload. Its storage counterpart, `IManagedStorage`, h
 | `ReadAsync(slot, allocator, ct)`                  | Reads the save. Returns envelope, payload and ranges; the caller owns the result.                              |
 | `ExistsAsync(slot, ct)`                           | Whether a save exists for the slot.                                                                            |
 | `DeleteAsync(slot, ct)`                           | Removes everything the slot stored.                                                                            |
+| `ValidateSlot(slot)`                              | Throws `ArgumentException` for a slot name the layout can't store. Default: the reserved version names.       |
 | `Dispose()`                                       | Releases the layout. The shipped layouts dispose their storage here.                                           |
 
 Optional capabilities:
@@ -168,6 +216,7 @@ Optional capabilities:
 |------------------------------------------------|------------------------------------------------------------------------------------------------------|
 | `IIncrementalSaveLayout.GetPersistedIds(slot)` | Ids whose data the layout holds for the slot. Empty: holds nothing.                                  |
 | `ISlotKeyMapper.TryGetSlot(key, out slot)`     | The slot a storage key belongs to, as a slice of the key; `false` for a key the layout never writes. |
+| `IVersionedSaveLayout`                         | Kept versions of a slot; see [Slot Versions](SlotVersions.md).                                       |
 
 Helpers (`Saesentsessis.Persistence.Layout`):
 

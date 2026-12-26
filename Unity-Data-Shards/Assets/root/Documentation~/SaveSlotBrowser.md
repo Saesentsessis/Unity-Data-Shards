@@ -49,17 +49,20 @@ The browser holds no state and owns nothing: it doesn't dispose the storage, and
 | `CanList`                                                 | Whether the storage implements `IListableStorage`. A wrapper such as `TransformStorage` reports true and may still fail when what it wraps can't list.      |
 | `PopulateAsync(IList<SaveSlotInfo>, CancellationToken)`   | Appends one entry per slot, ordered by slot name (ordinal), and returns how many it added. The list isn't cleared. Throws `NotSupportedException` when the storage can't list. |
 | `ReadHeaderAsync(string slot, CancellationToken)`         | Reads and decodes the slot's envelope header. Never throws except for cancellation and a null or empty slot: every failure is a `Status`.                   |
+| `ReadMetadataAsync(slot, version, verify, CancellationToken)` | Reads a save's [metadata file](SlotMetadata.md) without reading the save (unchecked by default; `verify` reads the save's envelope to check it). Dispose the result. |
 
 ### SaveSlotInfo
 
 | Member              | Description                                                                                                  |
 |---------------------|--------------------------------------------------------------------------------------------------------------|
-| `Slot`              | The slot name, as `SaveManager` accepts it.                                                                  |
+| `Slot`              | The slot name, as `SaveManager` accepts it. [`SlotName.TryGetName`](SlotName.md) turns it back into a typed name. |
 | `TotalBytes`        | Bytes the slot occupies across all its keys, as stored (still compressed and encrypted).                    |
 | `KeyCount`          | Storage keys the slot uses: 1 with a single-file layout, 1 + the number of shards with a multi-file one.    |
 | `ModifiedUtcTicks`  | The latest write time across the slot's keys, in UTC ticks; 0 when the storage doesn't know.                |
 | `HasModifiedTime`   | Whether `ModifiedUtcTicks` holds a usable time.                                                              |
 | `ModifiedUtc`       | `ModifiedUtcTicks` as a `DateTime`.                                                                          |
+| `HasMetadata`       | Whether the live save has a [metadata file](SlotMetadata.md), from the listing alone.                       |
+| `MetadataBytes`     | Its stored size, or -1 without one.                                                                          |
 
 ### SaveSlotHeader
 
@@ -75,6 +78,7 @@ Every field but `Status` means nothing unless `Status` is `Ok`.
 | `RecordCount`    | Number of shards in the save.                                                                               |
 | `TypeCount`      | Number of distinct shard types.                                                                             |
 | `Checksum`       | The envelope's stored xxHash3-64 checksum.                                                                  |
+| `MetadataLength` | Length of the [metadata file](SlotMetadata.md) the save was written with; 0 without one.                   |
 
 ### SaveSlotStatus
 
@@ -98,7 +102,7 @@ Two capabilities work together, and both are optional interfaces:
 | `SaveSlotBrowser`  | Combines the two: a `SaveSlotInfo` per slot, a `SaveSlotHeader` on request.               |
 
 - With [`SingleFileSaveLayout`](SingleFileSaveLayout.md) each key is a slot.
-- With [`MultiFileSaveLayout`](MultiFileSaveLayout.md) a slot's shard keys (`slot/<guid hex>`) are folded into the
+- With [`MultiFileSaveLayout`](MultiFileSaveLayout.md) a slot's shard keys (`slot/<guid hex>-<generation>`) are folded into the
   slot's entry, so `KeyCount` and `TotalBytes` cover the whole slot. Shard files left behind without their envelope
   key still show up as a slot; its header reads `Missing`.
 - Keys the layout doesn't recognize are skipped.
@@ -122,7 +126,7 @@ keys exist. Values are still read through `PlayerPrefs`.
 | Platform                    | Store read                                                    | Notes                                                       |
 |-----------------------------|---------------------------------------------------------------|-------------------------------------------------------------|
 | Windows (player and Editor) | Registry, `HKCU\Software\<company>\<product>`                 | The Editor reads its own branch, `HKCU\Software\Unity\UnityEditor\<company>\<product>`. |
-| macOS                       | The `NSUserDefaults` property list under `~/Library/Preferences` | Binary `bplist00`; several known file names are tried.    |
+| macOS                       | The user's preferences (`NSUserDefaults`)                     | Asks macOS, not the file, which is seconds behind.          |
 | Linux                       | `~/.config/unity3d/<company>/<product>/prefs`                 | Honours `XDG_CONFIG_HOME`.                                  |
 | Android                     | `SharedPreferences` `<package>.v2.playerprefs`                | **Requires the Android PlayerPrefs Reader sample.**         |
 | iOS, tvOS, WebGL, consoles  | Nothing                                                        | `PopulateAsync` throws `NotSupportedException`; use `FileStorage` there. |

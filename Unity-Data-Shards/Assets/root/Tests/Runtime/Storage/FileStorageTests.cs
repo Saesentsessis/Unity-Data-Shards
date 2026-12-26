@@ -278,6 +278,39 @@ namespace Saesentsessis.Persistence.Tests
 			}
 		});
 
+		/// <summary>
+		/// Load, save, load: every read after a rewrite must see the bytes just written, whether the new
+		/// save is longer or shorter than the one the previous read saw.
+		/// </summary>
+		[UnityTest]
+		public IEnumerator Read_AfterTheSlotWasRewritten_ReturnsTheNewBytes() => AsyncTest.Run(async () =>
+		{
+			var versions = new[]
+			{
+				new byte[] { 1, 2, 3 },
+				new byte[] { 4, 5, 6, 7, 8, 9, 10, 11 },
+				new byte[] { 12, 13 },
+				new byte[] { 14, 15, 16, 17 },
+			};
+
+			foreach (var version in versions)
+			{
+				var data = new NativeArray<byte>(version, Allocator.Persistent);
+				try
+				{
+					await _storage.WriteAsync("slot", data);
+				}
+				finally
+				{
+					data.Dispose();
+				}
+
+				using var read = await _storage.TryReadAsync("slot", Allocator.Persistent);
+				Assert.IsTrue(read.Found);
+				CollectionAssert.AreEqual(version, read.Data.ToArray());
+			}
+		});
+
 		[UnityTest]
 		public IEnumerator TryRead_MissingKey_NotFound() => AsyncTest.Run(async () =>
 		{

@@ -46,7 +46,15 @@ await manager.SaveAsync("slot-1", store);
 `SingleFileSaveLayout` rewrites every byte of the slot on every save. That is fine for the usual save (tens of shards,
 a few hundred KB) and for autosaves of that size. Consider [`MultiFileSaveLayout`](MultiFileSaveLayout.md) when a slot
 is large and only a few shards change between saves, for example a big world where each save touches one region.
-The trade is weaker atomicity: a crash mid-save can leave a multi-file slot with shards from two different saves.
+Both layouts land a save whole or not at all. The trade is more files and more storage calls per save, one listing
+the first time a layout saves a slot, and (in the cloud) Cloud Save's 200-file limit.
+
+### Kept versions
+
+The layout keeps [versions](SlotVersions.md) of a slot (the previous save, backups) as whole save files under
+`slot/<version>`. Over [`FileStorage`](FileStorage.md) keeping the previous save is a rename and costs no extra I/O;
+over any other storage each kept version costs a read and a write of the whole save. Deleting a slot deletes its
+versions.
 
 ## Properties
 
@@ -64,10 +72,11 @@ The trade is weaker atomicity: a crash mid-save can leave a multi-file slot with
 | `RequiresFullSnapshot`                            | Always `true`: every shard is serialized on every save.                                                                                     |
 | `HeaderReservation(in SaveEnvelope, int)`         | The exact size of everything in front of the payload: envelope + 4 + 24 per blob + 4.                                                       |
 | `WriteAsync(slot, envelope, payload, ranges, ct)` | Fills the reserved head of `payload`, checksums the whole buffer and hands it to storage as is.                                             |
-| `ReadAsync(slot, allocator, ct)`                  | Reads the key, verifies the checksum, parses the envelope and the blob index. Throws `InvalidOperationException` when the slot has no save. |
+| `ReadAsync(slot, allocator, ct)`                  | Reads the key, verifies the checksum, parses the envelope and the blob index. Throws `SaveNotFoundException` when the slot has no save. |
 | `ExistsAsync(slot, ct)`                           | Whether the storage has the slot's key.                                                                                                     |
-| `DeleteAsync(slot, ct)`                           | Deletes the slot's key.                                                                                                                     |
-| `TryGetSlot(key, out slot)`                       | `ISlotKeyMapper`: every non-empty key is a slot of its own. Used by [`SaveSlotBrowser`](SaveSlotBrowser.md).                                |
+| `DeleteAsync(slot, ct)`                           | Deletes the slot's key and its [versions](SlotVersions.md) (every `slot/<version>` key a listing finds; `slot/old` over a storage that can't list). |
+| `TryGetSlot(key, out slot)`                       | `ISlotKeyMapper`: every non-empty key is a slot of its own, except a version's `slot/<version>`, which belongs to `slot`. Used by [`SaveSlotBrowser`](SaveSlotBrowser.md). |
+| `IVersionedSaveLayout` members                    | Kept versions: see [Slot Versions](SlotVersions.md). A restore checks the version's checksum before anything is written.                    |
 | `Dispose()`                                       | Disposes the storage.                                                                                                                       |
 
 You normally don't call these yourself: `SaveManager` does. Calling `WriteAsync` directly needs a buffer laid out the
@@ -85,10 +94,10 @@ way `SaveManager` lays it out (header space reserved, blob offsets counted from 
 ```
 
 All integers are little-endian. Range offsets count from the start of the payload. The envelope is described in the
-[Technical Deep Dive](TechnicalDeepDive.md): a fixed 32-byte header, one entry per shard type (full name, assembly
-name, schema version) and a 20-byte record per shard.
+[Technical Deep Dive](TechnicalDeepDive.md): a fixed 64-byte header (32 in format v4), one entry per shard type (full name, assembly
+name, schema version) and a 24-byte record per shard (format v5; this layout leaves each record's generation at 0).
 
-Per shard, the file carries 44 bytes on top of the shard's own bytes: the 20-byte record and the 24-byte range. Per
+Per shard, the file carries 48 bytes on top of the shard's own bytes: the 24-byte record and the 24-byte range. Per
 type, it carries the type's names and 12 bytes.
 
 The envelope sits at offset 0, as in every layout, so [`SaveSlotBrowser`](SaveSlotBrowser.md) and the
@@ -108,8 +117,9 @@ serialization starts, so `SaveManager` leaves that gap and serializes the shards
 writes the envelope, the blob index and the payload length into the gap and hands the same buffer to storage: the
 buffer the shards were serialized into is the file. With `FileStorage`, nothing is copied on the way to disk.
 
-**Loading** briefly holds about twice the save: the storage reads the whole file into one buffer, the layout copies
-the payload out of it into a second one, and the first is freed before the shards are deserialized.
+**Loading** holds the save once: the storage reads the whole file into one buffer, in the allocator the caller asked
+for, and the payload handed on for deserialization is a view into the end of that buffer. Nothing is copied. (Before
+0.8.0 the layout copied the payload into a second buffer, so a load briefly held twice the save.)
 
 Serializers and storages add their own costs on top: `UnityJsonSerializer` keeps a string per shard, and
 `PlayerPrefsStorage` and transforms build their own buffers. [Performance](Performance.md) lists what each

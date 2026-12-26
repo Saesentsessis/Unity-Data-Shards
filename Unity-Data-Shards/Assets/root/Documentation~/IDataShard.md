@@ -70,9 +70,18 @@ that haven't changed:
 
 `SingleFileSaveLayout` always writes the whole slot, so dirty flags only matter with layouts that write per shard.
 
+> [!NOTE]
+> **A change without the flag isn't saved**, and nothing fails. The Editor looks for that: with
+> `ENABLE_PERSISTENCE_INTEGRITY_CHECKS` defined (**Tools/Saesentsessis/Persistence/Integrity Checks**, on by default),
+> every save that skips clean shards compares their data with what was last saved or loaded, and logs one warning
+> naming the shards that changed. The check serializes those shards again, so saves and loads take longer in the
+> Editor; players never run it. A shard whose serialized form changes by itself, like a time written in
+> `OnBeforeSerialize`, is reported too.
+
 ### Schema versions
 
-`[ShardSchema(version)]` gives the class a schema version (no attribute means version 0). The save stores each
+`[ShardSchema(version)]` gives the class a schema version (no attribute means version 0; a negative version throws,
+naming the type, the first time the type is saved or loaded). The save stores each
 shard type's **full name, assembly name and version**; on load:
 
 - a blob with the current version is deserialized directly;

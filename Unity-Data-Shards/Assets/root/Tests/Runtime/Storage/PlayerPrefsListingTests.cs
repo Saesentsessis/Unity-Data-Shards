@@ -13,9 +13,9 @@ namespace Saesentsessis.Persistence.Tests
 	/// <remarks>
 	/// Per-platform reader tests live beside this file, each under its own define:
 	/// <c>WindowsPlayerPrefsReaderTests</c>, <c>MacPlayerPrefsReaderTests</c>,
-	/// <c>LinuxPlayerPrefsReaderTests</c>. The prefs <i>formats</i> are covered by
-	/// <c>PrefsParserTests</c>, which is deliberately ungated — the parsers have no platform
-	/// dependency, and gating them would make them untestable by anyone not on that platform.
+	/// <c>LinuxPlayerPrefsReaderTests</c>. The format of the Linux file is covered by
+	/// <c>UnityPrefsXmlReaderTests</c>, which is deliberately ungated: the parser has no platform
+	/// dependency, and gating it would make it untestable by anyone not on Linux.
 	/// </remarks>
 	public class PlayerPrefsListingTests
 	{

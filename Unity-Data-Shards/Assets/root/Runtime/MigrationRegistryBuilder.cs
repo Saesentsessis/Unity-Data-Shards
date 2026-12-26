@@ -23,11 +23,14 @@ namespace Saesentsessis.Persistence
 
 		/// <summary>
 		/// Creates a <see cref="MigrationRegistry"/> and registers every collected migration,
-		/// preserving <see cref="MigrationRegistry.Register"/>'s duplicate/version validation.
+		/// preserving <see cref="MigrationRegistry.Register"/>'s duplicate/version validation, then
+		/// checks the chains (<see cref="MigrationRegistry.Validate"/>).
 		/// </summary>
 		public MigrationRegistry Build()
 		{
-			return new MigrationRegistry(_migrations);
+			var registry = new MigrationRegistry(_migrations);
+			registry.Validate();
+			return registry;
 		}
 	}
 }

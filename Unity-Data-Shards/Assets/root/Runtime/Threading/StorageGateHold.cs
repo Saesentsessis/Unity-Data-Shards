@@ -37,6 +37,19 @@ namespace Saesentsessis.Persistence.Threading
 		public void Enter() => _semaphore?.Wait();
 
 		/// <summary>
+		/// Claims the resource only if it is free, without waiting. Where the gates are compiled out it always
+		/// succeeds: nothing is coordinated there.
+		/// </summary>
+		public bool TryEnter() => _semaphore == null || _semaphore.Wait(0);
+
+		/// <summary>
+		/// Claims the resource, waiting at most <paramref name="milliseconds"/> for the holder. For a synchronous
+		/// operation on a thread the holder may need: a holder that runs elsewhere finishes within the wait, one
+		/// that needs this thread never would.
+		/// </summary>
+		public bool TryEnter(int milliseconds) => _semaphore == null || _semaphore.Wait(milliseconds);
+
+		/// <summary>
 		/// Releases the resource. Pair with every successful <see cref="Enter"/> or
 		/// <see cref="EnterAsync"/>, and with nothing else.
 		/// </summary>
@@ -46,5 +59,8 @@ namespace Saesentsessis.Persistence.Threading
 		/// thread-pool hop and releases after coming back.
 		/// </remarks>
 		public void Exit() => _semaphore?.Release();
+
+		/// <summary>The semaphore behind this hold, or null where gates are compiled out. Test-only: tells gates apart.</summary>
+		internal object Gate => _semaphore;
 	}
 }

@@ -1,0 +1,3 @@
+# Save fixtures are raw bytes: never convert line endings or diff them as text.
+* binary
+.gitattributes text eol=lf

@@ -112,6 +112,7 @@ namespace Saesentsessis.Persistence.Tests
 
 			await manager.SaveAsync(Slot, store);
 			Assert.AreEqual(11, storage.WriteCounts.Values.Sum(), "First save: 10 shard files + envelope.");
+			var firstKeys = ShardKeys(storage);
 
 			((TestShard)store[3]).MarkDirty();
 			((TestShard)store[6]).MarkDirty();
@@ -120,7 +121,13 @@ namespace Saesentsessis.Persistence.Tests
 
 			Assert.AreEqual(14, storage.WriteCounts.Values.Sum(), "Second save: 2 dirty files + envelope only.");
 			Assert.AreEqual(2, storage.WriteCounts[Slot], "Envelope is rewritten every save.");
-			Assert.AreEqual(8, storage.WriteCounts.Count(kv => kv.Value == 1 && kv.Key != Slot), "Clean shard files untouched.");
+
+			// The dirty shards went to new keys (copy-on-write) and their previous files were deleted.
+			var secondKeys = ShardKeys(storage);
+			var kept = firstKeys.Intersect(secondKeys).ToList();
+			Assert.AreEqual(10, secondKeys.Count, "One file per shard: the replaced generations are gone.");
+			Assert.AreEqual(8, kept.Count, "Clean shard files untouched: same keys as after the first save.");
+			Assert.IsTrue(kept.All(k => storage.WriteCounts[k] == 1), "Clean shard files written once only.");
 		});
 
 		[UnityTest]
@@ -231,7 +238,7 @@ namespace Saesentsessis.Persistence.Tests
 		});
 
 		[UnityTest]
-		public IEnumerator UnchangedMembership_DeletesNothing() => AsyncTest.Run(async () =>
+		public IEnumerator UnchangedMembership_DeletesOnlyTheRewrittenShardsPreviousFile() => AsyncTest.Run(async () =>
 		{
 			using var manager = CreateManager(out var storage);
 			var store = CreateShards(4);
@@ -240,8 +247,9 @@ namespace Saesentsessis.Persistence.Tests
 			((TestShard)store[1]).MarkDirty();
 			await manager.SaveAsync(Slot, store);
 
-			Assert.AreEqual(5, storage.Data.Count, "A save that changes no membership must delete nothing.");
-			Assert.AreEqual(0, storage.DeleteCount, "The orphan sweep must not touch storage when nothing moved.");
+			Assert.AreEqual(5, storage.Data.Count, "A save that changes no membership leaves one file per shard.");
+			Assert.AreEqual(1, storage.DeleteCount,
+				"Only the rewritten shard's previous generation goes: no shard left the slot, so nothing else is deleted.");
 		});
 
 		[UnityTest]

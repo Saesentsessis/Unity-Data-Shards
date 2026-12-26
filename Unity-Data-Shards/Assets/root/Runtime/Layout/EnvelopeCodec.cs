@@ -11,13 +11,18 @@ using Unity.Mathematics;
 namespace Saesentsessis.Persistence.Layout
 {
 	/// <summary>
-	/// Fixed binary codec for <see cref="SaveEnvelope"/>, format v4:
+	/// Fixed binary codec for <see cref="SaveEnvelope"/>, format v5 (v4 is still read):
 	/// <code>
 	/// [Checksum:8] | hashed region: [FormatVersion:4][Magic:4][TimestampUtc:8][TypeCount:4][RecordCount:4]
+	///   v5 only:    [MetadataHash:8][Sequence:8][MetadataLength:4][Flags:4][Reserved:8]   (64 bytes in all)
 	///   per type:   [nameLen:4][utf8 name][asmLen:4][utf8 asm][schemaVersion:4]
-	///   per record: [guid:16][typeIndex:4]        (one memcpy for the whole block)
+	///   per record: [guid:16][typeIndex:4][generation:4]   (v5; one memcpy for the whole block)
+	///               [guid:16][typeIndex:4]                 (v4; generation reads as 0)
 	///   (single-file layouts append [ranges][payload] here)
 	/// </code>
+	/// Every write is v5. A release that only reads v4 refuses a v5 save as
+	/// <see cref="SaveCorruptedExceptionReason.UnsupportedVersion"/>, which is the honest answer for a
+	/// save made by a newer version.
 	/// The checksum (xxHash3-64) covers everything from <see cref="HashedRegionOffset"/> to the end
 	/// of the buffer the layout hands in — single-file layouts append ranges and payload after the
 	/// envelope, so those are hashed too. Only the checksum field itself sits outside the hash: the
@@ -25,7 +30,7 @@ namespace Saesentsessis.Persistence.Layout
 	/// to a different decoder. Both counts live in the fixed header, which lets a decoder size and
 	/// bounds-check the entire body before parsing any of it.
 	/// <para>
-	/// <b>The format is little-endian only.</b> The 32-byte header and the record block are
+	/// <b>The format is little-endian only.</b> The 64-byte header and the record block are
 	/// transferred as raw struct memory, so their in-memory layout is the wire layout. Every Unity
 	/// target is little-endian; <see cref="AssertLittleEndian"/> fails loudly if that ever stops
 	/// being true rather than writing files nothing can read back. Variable-length fields (string
@@ -49,6 +54,9 @@ namespace Saesentsessis.Persistence.Layout
 
 		// Smallest possible encoded type entry: two empty strings plus a schema version.
 		private const int MinTypeEntryBytes = 4 + 4 + 4;
+
+		// A format v4 record: [guid:16][typeIndex:4], no generation.
+		private const int V4RecordSize = 16 + 4;
 
 		private static readonly UTF8Encoding Utf8 = new(encoderShouldEmitUTF8Identifier: false);
 
@@ -135,7 +143,17 @@ namespace Saesentsessis.Persistence.Layout
 			var headerSize = UnsafeUtility.SizeOf<SaveEnvelopeHeader>();
 			var headerSpan = writer.GetSpan(headerSize)[..headerSize];
 
+			// Always the current version: an envelope decoded from an older save keeps that save's
+			// version in its header, and writing it back as is would label v5 records as v4.
 			var header = envelope.Header;
+			header.FormatVersion = SaveEnvelope.CurrentFormatVersion;
+
+			// Reserved fields mean nothing yet, so they are written as zero even when an envelope decoded from
+			// a save carried something there: a later release that gives them a meaning must find zero, not
+			// whatever an older file held.
+			header.Sequence = 0;
+			header.Flags = 0;
+			header.Reserved = 0;
 			MemoryMarshal.Write(headerSpan, ref header);
 
 			writer.Advance(headerSize);
@@ -169,40 +187,8 @@ namespace Saesentsessis.Persistence.Layout
 		/// </summary>
 		public static SaveEnvelope Read(ReadOnlySpan<byte> data, out int bytesConsumed)
 		{
-			AssertLittleEndian();
-
-			var offset = data.ParseEnvelopeHeader(out var header);
-
-			// Cheapest rejection first: is this one of ours at all?
-			if (header.Magic != SaveEnvelopeHeader.ExpectedMagic)
-				throw new SaveCorruptedException(
-					$"Envelope magic {header.Magic:x8} does not match {SaveEnvelopeHeader.ExpectedMagic:x8} — this data was not written by Unity Data Shards.",
-					SaveCorruptedExceptionReason.InvalidMagic);
-
-			if (header.FormatVersion != SaveEnvelope.CurrentFormatVersion)
-				throw new SaveCorruptedException(
-					$"Unsupported envelope version {header.FormatVersion}, expected {SaveEnvelope.CurrentFormatVersion}.",
-					SaveCorruptedExceptionReason.UnsupportedVersion);
-
-			if ((uint)header.TypeCount > MaxCount)
-				throw new SaveCorruptedException($"Envelope type count {header.TypeCount} is out of range.",
-					SaveCorruptedExceptionReason.TypeCountOverflow);
-
-			if ((uint)header.RecordCount > MaxCount)
-				throw new SaveCorruptedException($"Envelope record count {header.RecordCount} is out of range.",
-					SaveCorruptedExceptionReason.RecordCountOverflow);
-
-			var recordSize = UnsafeUtility.SizeOf<ShardRecord>();
-
-			// Both counts sit in the fixed header, so the smallest body they could possibly describe
-			// is known before a single byte of it is parsed. Checking that here means a hostile count
-			// cannot drive a multi-megabyte allocation out of a few dozen bytes of input.
-			var minimumBody = (long)header.TypeCount * MinTypeEntryBytes + (long)header.RecordCount * recordSize;
-
-			if (minimumBody > data.Length - offset)
-				throw new SaveCorruptedException(
-					$"Envelope truncated: {header.TypeCount} types and {header.RecordCount} records need at least {minimumBody} bytes, {data.Length - offset} remain.",
-					SaveCorruptedExceptionReason.EnvelopeTruncated);
+			var offset = ReadValidatedHeader(data, out var header, out var recordSize);
+			var isV4 = recordSize == V4RecordSize;
 
 			var types = new SerializedType[header.TypeCount];
 
@@ -214,32 +200,153 @@ namespace Saesentsessis.Persistence.Layout
 				types[i] = new SerializedType(typeName, assemblyName, schemaVersion);
 			}
 
-			var recordsByteSize = header.RecordCount * recordSize;
-
-			// Re-checked against the true offset: the type table above consumed a variable amount.
-			if (data.Length - offset < recordsByteSize)
-				throw new SaveCorruptedException(
-					$"Envelope truncated: {header.RecordCount} records need {recordsByteSize} bytes, {data.Length - offset} remain.",
-					SaveCorruptedExceptionReason.EnvelopeTruncated);
-
 			var records = new ShardRecord[header.RecordCount];
+			var block = RecordBlock(data, offset, header.RecordCount, recordSize);
 
 			for (var i = 0; i < header.RecordCount; i++)
 			{
 				ref var record = ref records[i];
-				record = MemoryMarshal.Read<ShardRecord>(data.Slice(offset, recordSize));
+				record = RecordAt(block, i, isV4);
 
 				// Every type index must point inside the type table.
 				if (math.asuint(record.TypeIndex) >= header.TypeCount)
 					throw new SaveCorruptedException(
 						$"Record {i} references type index {record.TypeIndex}, but only {header.TypeCount} types are stored.",
 						SaveCorruptedExceptionReason.TypeIndexOutOfRange);
-
-				offset += recordSize;
 			}
 
-			bytesConsumed = offset;
+			bytesConsumed = offset + block.Length;
 			return SaveEnvelope.Create(header, types, records);
+		}
+
+		/// <summary>
+		/// The record block of an envelope, found without decoding its type table: what a caller that only
+		/// needs the shard ids and generations reads, allocating nothing. Validated like <see cref="Read"/>,
+		/// except the type names' bytes and the records' type indices. <paramref name="bytesConsumed"/> is the
+		/// end of the block. Read each record with <see cref="RecordAt"/>.
+		/// </summary>
+		internal static ReadOnlySpan<byte> ReadRecordBlock(ReadOnlySpan<byte> data, out int recordCount,
+			out bool isV4, out int bytesConsumed)
+		{
+			int offset = ReadValidatedHeader(data, out SaveEnvelopeHeader header, out int recordSize);
+
+			for (int i = 0; i < header.TypeCount; i++)
+			{
+				SkipString(data, ref offset);
+				SkipString(data, ref offset);
+				ReadInt(data, ref offset);
+			}
+
+			ReadOnlySpan<byte> block = RecordBlock(data, offset, header.RecordCount, recordSize);
+			recordCount = header.RecordCount;
+			isV4 = recordSize == V4RecordSize;
+			bytesConsumed = offset + block.Length;
+			return block;
+		}
+
+		/// <summary>
+		/// Record <paramref name="index"/> of a block from <see cref="ReadRecordBlock"/> (v4 records read generation 0).
+		/// </summary>
+		internal static ShardRecord RecordAt(ReadOnlySpan<byte> block, int index, bool isV4)
+		{
+			if (isV4 == false)
+				return MemoryMarshal.Read<ShardRecord>(block.Slice(index * UnsafeUtility.SizeOf<ShardRecord>()));
+
+			ReadOnlySpan<byte> record = block.Slice(index * V4RecordSize, V4RecordSize);
+
+			return new ShardRecord
+			{
+				Id = MemoryMarshal.Read<SerializableGuid>(record),
+				TypeIndex = BinaryPrimitives.ReadInt32LittleEndian(record.Slice(16, 4)),
+				Generation = 0
+			};
+		}
+
+		private static ReadOnlySpan<byte> RecordBlock(ReadOnlySpan<byte> data, int offset, int recordCount, int recordSize)
+		{
+			int recordsByteSize = recordCount * recordSize;
+
+			// Re-checked against the true offset: the type table before it took a variable amount.
+			if (data.Length - offset < recordsByteSize)
+				throw new SaveCorruptedException(
+					$"Envelope truncated: {recordCount} records need {recordsByteSize} bytes, {data.Length - offset} remain.",
+					SaveCorruptedExceptionReason.EnvelopeTruncated);
+
+			return data.Slice(offset, recordsByteSize);
+		}
+
+		/// <summary>
+		/// Parses and validates the fixed header: magic, version, counts and the smallest body they describe.
+		/// Returns the offset of the type table.
+		/// </summary>
+		private static int ReadValidatedHeader(ReadOnlySpan<byte> data, out SaveEnvelopeHeader header, out int recordSize)
+		{
+			AssertLittleEndian();
+
+			var offset = data.ParseEnvelopeHeader(out header);
+
+			// Cheapest rejection first: is this one of ours at all?
+			if (header.Magic != SaveEnvelopeHeader.ExpectedMagic)
+				throw new SaveCorruptedException(
+					$"Envelope magic {header.Magic:x8} does not match {SaveEnvelopeHeader.ExpectedMagic:x8} — this data was not written by Unity Data Shards.",
+					SaveCorruptedExceptionReason.InvalidMagic);
+
+			if (header.FormatVersion < SaveEnvelope.OldestReadableFormatVersion
+				|| header.FormatVersion > SaveEnvelope.CurrentFormatVersion)
+				throw new SaveCorruptedException(
+					$"Unsupported envelope version {header.FormatVersion}: this version reads " +
+					$"{SaveEnvelope.OldestReadableFormatVersion} to {SaveEnvelope.CurrentFormatVersion}.",
+					SaveCorruptedExceptionReason.UnsupportedVersion);
+
+			if (data.Length < offset)
+				throw new SaveCorruptedException(
+					$"Envelope truncated: its {offset}-byte header needs more than the {data.Length} bytes present.",
+					SaveCorruptedExceptionReason.EnvelopeTruncated);
+
+			if (header.MetadataLength < 0)
+				throw new SaveCorruptedException($"Envelope metadata length {header.MetadataLength} is negative.",
+					SaveCorruptedExceptionReason.EnvelopeTruncated);
+
+			if ((uint)header.TypeCount > MaxCount)
+				throw new SaveCorruptedException($"Envelope type count {header.TypeCount} is out of range.",
+					SaveCorruptedExceptionReason.TypeCountOverflow);
+
+			if ((uint)header.RecordCount > MaxCount)
+				throw new SaveCorruptedException($"Envelope record count {header.RecordCount} is out of range.",
+					SaveCorruptedExceptionReason.RecordCountOverflow);
+
+			recordSize = header.FormatVersion == 4 ? V4RecordSize : UnsafeUtility.SizeOf<ShardRecord>();
+
+			// Both counts sit in the fixed header, so the smallest body they could possibly describe
+			// is known before a single byte of it is parsed. Checking that here means a hostile count
+			// cannot drive a multi-megabyte allocation out of a few dozen bytes of input.
+			var minimumBody = (long)header.TypeCount * MinTypeEntryBytes + (long)header.RecordCount * recordSize;
+
+			if (minimumBody > data.Length - offset)
+				throw new SaveCorruptedException(
+					$"Envelope truncated: {header.TypeCount} types and {header.RecordCount} records need at least {minimumBody} bytes, {data.Length - offset} remain.",
+					SaveCorruptedExceptionReason.EnvelopeTruncated);
+
+			return offset;
+		}
+
+		/// <summary>xxHash3-64 of <paramref name="data"/>, as the metadata reference and multi-file shard files use it.</summary>
+		public static unsafe ulong Hash(ReadOnlySpan<byte> data)
+		{
+			// `fixed` yields a null pointer for empty spans; hash a valid dummy address with length 0
+			// to get the canonical empty-input hash instead.
+			if (data.IsEmpty)
+			{
+				byte zero = 0;
+				var empty = xxHash3.Hash64(&zero, 0);
+				return ((ulong)empty.y << 32) | empty.x;
+			}
+
+			fixed (byte* ptr = data)
+			{
+				var hash = xxHash3.Hash64(ptr, data.Length);
+				return ((ulong)hash.y << 32) | hash.x;
+			}
 		}
 
 		/// <summary>xxHash3-64 over the hashed region: everything past the checksum field.</summary>
@@ -344,6 +451,13 @@ namespace Saesentsessis.Persistence.Layout
 
 		private static string ReadString(ReadOnlySpan<byte> data, ref int offset)
 		{
+			var byteCount = SkipString(data, ref offset);
+			return Utf8.GetString(data.Slice(offset - byteCount, byteCount));
+		}
+
+		/// <summary>Validates a length-prefixed string and steps past it; returns its byte count.</summary>
+		private static int SkipString(ReadOnlySpan<byte> data, ref int offset)
+		{
 			var byteCount = ReadInt(data, ref offset);
 
 			// Never gated. The unsigned cast is the only rejection of a NEGATIVE length, which the
@@ -359,9 +473,8 @@ namespace Saesentsessis.Persistence.Layout
 				throw new SaveCorruptedException($"Envelope truncated at offset {offset} (need {byteCount} bytes, {data.Length - offset} remain).",
 					SaveCorruptedExceptionReason.EnvelopeTruncated);
 
-			var value = Utf8.GetString(data.Slice(offset, byteCount));
 			offset += byteCount;
-			return value;
+			return byteCount;
 		}
 	}
 }

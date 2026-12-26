@@ -6,85 +6,69 @@ using UnityEngine;
 
 namespace Saesentsessis.Persistence.Editor.Attributes
 {
-	/// <summary>
-	/// Searchable type chooser shown by <see cref="SubclassPickerDrawer"/>, grouped by the trailing
-	/// namespace segment of each candidate.
-	/// </summary>
-	/// <remarks>
-	/// Rows carry their payload as <see cref="SubclassDropdownItem"/> rather than through
-	/// <see cref="AdvancedDropdownItem.id"/>, which Unity overwrites — see that type's remarks.
-	/// </remarks>
+	/// <summary>The searchable menu of <see cref="SubclassPickerDrawer"/>, with submenus if the classes come from several namespaces.</summary>
 	internal sealed class SubclassDropdown : AdvancedDropdown
 	{
-		/// <summary>Label of the row that clears the reference.</summary>
+		/// <summary>The row that clears the field.</summary>
 		internal const string NullDisplayName = "None";
-		
+
+		private const float MinimumHeight = 220f;
+
 		private readonly Type _baseType;
 		private readonly SubclassCandidate[] _candidates;
 		private readonly Action<Type> _onSelected;
 
-		public SubclassDropdown(AdvancedDropdownState state, Type baseType, SubclassCandidate[] candidates,
-			Action<Type> onSelected) : base(state)
+		/// <param name="candidates">Sorted by <see cref="SubclassCandidate.SortKey"/>.</param>
+		/// <param name="onSelected">Gets null for "None".</param>
+		public SubclassDropdown(AdvancedDropdownState state, Type baseType, SubclassCandidate[] candidates, Action<Type> onSelected) : base(state)
 		{
 			_baseType = baseType;
 			_candidates = candidates;
 			_onSelected = onSelected;
 
-			minimumSize = new Vector2(minimumSize.x, 220f);
+			minimumSize = new Vector2(minimumSize.x, MinimumHeight);
 		}
 
-		protected override AdvancedDropdownItem BuildRoot()
+		internal AdvancedDropdownItem CreateItems()
 		{
 			var root = new AdvancedDropdownItem(ObjectNames.NicifyVariableName(_baseType.Name));
-				
+
 			root.AddChild(new SubclassDropdownItem(NullDisplayName, default));
 			root.AddSeparator();
 
 			if (_candidates.Length == 0)
 			{
-				root.AddChild(new AdvancedDropdownItem($"No [Serializable] implementations of {_baseType.Name}")
-				{
-					enabled = false,
-					id = -1,
-				});
-
+				root.AddChild(new AdvancedDropdownItem($"No [Serializable] class for {_baseType.Name}") { enabled = false });
 				return root;
 			}
 
+			// Sorted, so the first and the last one tell. A single submenu would only be one more click
+			bool hasGroups = _candidates[0].Group != _candidates[_candidates.Length - 1].Group;
 			var groups = new Dictionary<string, AdvancedDropdownItem>();
 
-			// Forward, because AdvancedDropdown lists children in insertion order and the
-			// candidates arrive sorted by SortKey — iterating backwards would present them
-			// reverse-alphabetically.
-			for (var i = 0; i < _candidates.Length; i++)
+			foreach (SubclassCandidate candidate in _candidates)
 			{
-				ref readonly var candidate = ref _candidates[i];
-				var item = new SubclassDropdownItem(candidate.DisplayName, in candidate);
-					
-				var parent = root;
+				AdvancedDropdownItem parent = root;
 
-				if (string.IsNullOrEmpty(candidate.Group) == false
-				    && groups.TryGetValue(candidate.Group, out parent) == false)
+				if (hasGroups && candidate.Group.Length > 0 && groups.TryGetValue(candidate.Group, out parent) == false)
 				{
 					parent = new AdvancedDropdownItem(candidate.Group);
-					groups[candidate.Group] = parent;
+					groups.Add(candidate.Group, parent);
 					root.AddChild(parent);
 				}
 
-				parent.AddChild(item);
+				parent.AddChild(new SubclassDropdownItem(candidate.DisplayName, candidate));
 			}
 
 			return root;
 		}
 
+		protected override AdvancedDropdownItem BuildRoot() => CreateItems();
+
 		protected override void ItemSelected(AdvancedDropdownItem item)
 		{
-			if (item is not SubclassDropdownItem typedItem)
-				return;
-
-			ref readonly var candidate = ref typedItem.Candidate;
-
-			_onSelected(candidate.Type);
+			if (item is SubclassDropdownItem picked)
+				_onSelected(picked.Candidate.Type);
 		}
 	}
 }

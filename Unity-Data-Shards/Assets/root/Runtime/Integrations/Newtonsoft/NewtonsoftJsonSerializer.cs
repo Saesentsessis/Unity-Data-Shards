@@ -22,9 +22,32 @@ namespace Saesentsessis.Persistence.Serialization.Newtonsoft
 
 		private readonly JsonSerializer _serializer;
 
+		/// <summary>
+		/// The settings used when none are passed to the constructor, as a fresh instance to start your
+		/// own from. Differs from Newtonsoft's defaults in two places:
+		/// <list type="bullet">
+		/// <item><description><c>ObjectCreationHandling.Replace</c>: a collection the shard already holds
+		/// (filled by a field initializer or the constructor) is replaced by the loaded one. Newtonsoft's
+		/// default reuses it and appends the loaded items, so such a list doubled on every load.</description></item>
+		/// <item><description><c>DateParseHandling.None</c>: a string that looks like a date stays a string
+		/// in members typed <c>object</c> or <c>JToken</c>, instead of becoming a <c>DateTime</c>.</description></item>
+		/// </list>
+		/// Everything else is Newtonsoft's default (<c>MaxDepth</c> 64 included). The contract resolver
+		/// and the GUID converter are added by the constructor, as for settings you pass in.
+		/// </summary>
+		public static JsonSerializerSettings CreateDefaultSettings() => new()
+		{
+			ObjectCreationHandling = ObjectCreationHandling.Replace,
+			DateParseHandling = DateParseHandling.None
+		};
+
+		/// <param name="settings">
+		/// Used as given, apart from the contract resolver and the GUID converter, which are added
+		/// when missing. Null uses <see cref="CreateDefaultSettings"/>.
+		/// </param>
 		public NewtonsoftJsonSerializer(JsonSerializerSettings settings = null)
 		{
-			settings ??= new JsonSerializerSettings();
+			settings ??= CreateDefaultSettings();
 
 			// Default to Unity's field-based contract so shards written for UnityJsonSerializer
 			// (private [SerializeField] fields, get-only Identifier) round-trip unchanged. A caller
@@ -69,7 +92,7 @@ namespace Saesentsessis.Persistence.Serialization.Newtonsoft
 
 			// CloseOutput: the adapter wraps the pipeline's arena, and disposing the JSON writer
 			// must not be able to end the save.
-			using (var jsonWriter = new JsonTextWriter(text) { CloseOutput = false })
+			using (var jsonWriter = new JsonTextWriter(text) { CloseOutput = false, ArrayPool = JsonCharPool.Instance })
 				_serializer.Serialize(jsonWriter, value, type);
 
 			// Settles any surrogate half the encoder is still carrying.
@@ -80,7 +103,11 @@ namespace Saesentsessis.Persistence.Serialization.Newtonsoft
 		{
 			var json = Utf8NoBom.GetString(data);
 
-			using var reader = new JsonTextReader(new System.IO.StringReader(json));
+			using var reader = new JsonTextReader(new System.IO.StringReader(json))
+			{
+				ArrayPool = JsonCharPool.Instance,
+			};
+
 			return _serializer.Deserialize(reader, type);
 		}
 

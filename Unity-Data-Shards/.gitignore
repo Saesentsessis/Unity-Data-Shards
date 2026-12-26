@@ -85,3 +85,15 @@ crashlytics-build.properties
 # NuGetForUnity restore output (restore via Assets/packages.config)
 /[Aa]ssets/[Pp]ackages/
 /[Aa]ssets/[Pp]ackages.meta
+
+# Save fixture generator (Tests/Runtime/Fixtures): its project file is source, its build output isn't
+!/[Aa]ssets/root/Tests/Runtime/Fixtures/SaveFixtureGenerator~/SaveFixtureGenerator.csproj
+/[Aa]ssets/root/Tests/Runtime/Fixtures/SaveFixtureGenerator~/bin/
+/[Aa]ssets/root/Tests/Runtime/Fixtures/SaveFixtureGenerator~/obj/
+!/[Aa]ssets/root/Tests/Runtime/Fixtures/SaveFixtureGeneratorTests~/SaveFixtureGeneratorTests.csproj
+/[Aa]ssets/root/Tests/Runtime/Fixtures/SaveFixtureGeneratorTests~/bin/
+/[Aa]ssets/root/Tests/Runtime/Fixtures/SaveFixtureGeneratorTests~/obj/
+
+# Samples imported from Assets/root/Samples~ by commands/import-samples.ps1 (Samples~ is the source)
+/[Aa]ssets/[Ss]amples/
+/[Aa]ssets/[Ss]amples.meta

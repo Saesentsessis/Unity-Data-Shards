@@ -70,7 +70,23 @@ namespace Saesentsessis.Persistence.Threading
 #endif
 		}
 
-		/// <summary>Releases <paramref name="key"/>. Pair with every successful Enter/EnterAsync.</summary>
+		/// <summary>
+		/// Claims <paramref name="key"/> only if nothing holds it, without waiting: for a synchronous operation on a
+		/// thread the holder may need. Without safe concurrency there is nothing to wait for, so it succeeds, except
+		/// that the integrity checks' overlap detector reports an overlap as false instead of throwing.
+		/// </summary>
+		public bool TryEnter(string key)
+		{
+#if ENABLE_PERSISTENCE_SAFE_CONCURRENCY
+			return _gates.GetOrAdd(key, static _ => new SemaphoreSlim(1, 1)).Wait(0);
+#elif ENABLE_PERSISTENCE_INTEGRITY_CHECKS
+			return _inFlight.TryAdd(key, 0);
+#else
+			return true;
+#endif
+		}
+
+		/// <summary>Releases <paramref name="key"/>. Pair with every successful Enter/EnterAsync/TryEnter.</summary>
 		public void Exit(string key)
 		{
 #if ENABLE_PERSISTENCE_SAFE_CONCURRENCY

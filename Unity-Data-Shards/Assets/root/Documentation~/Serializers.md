@@ -53,7 +53,7 @@ installed (`NewtonsoftJsonSerializer`), and four samples for libraries Unity can
 | Serializer                   | Where                                             | Private `[SerializeField]` fields       | `SerializableGuid` as | Extra cost                                          | IL2CPP                              |
 |------------------------------|---------------------------------------------------|-----------------------------------------|-----------------------|-----------------------------------------------------|-------------------------------------|
 | `UnityJsonSerializer`        | built in                                          | yes                                     | `{"head":…,"tail":…}` | a UTF-16 string per shard, on save and on load      | works                               |
-| `NewtonsoftJsonSerializer`   | built in, needs `com.unity.nuget.newtonsoft-json` | yes                                     | 32-digit hex string   | a string per id on save; a string per shard on load | preserve shard types from stripping |
+| `NewtonsoftJsonSerializer`   | built in, needs `com.unity.nuget.newtonsoft-json` | yes                                     | 32-digit hex string   | its own work per value and a string per id on save; a string per shard on load | preserve shard types from stripping |
 | `SystemTextJsonSerializer`   | sample                                            | yes, with the default options           | 32-digit hex string   | none                                                | preserve shard types from stripping |
 | `MessagePackShardSerializer` | sample                                            | only with MessagePack's own annotations | 16 raw bytes          | a `byte[]` copy per shard on load                   | needs `mpc`-generated resolvers     |
 | `MemoryPackShardSerializer`  | sample                                            | only with MemoryPack's own annotations  | 16 raw bytes          | none                                                | works (source generated)            |
@@ -64,8 +64,8 @@ All six declare `SupportsBackgroundSerialization = true`.
 - **Small saves, no dependencies:** `UnityJsonSerializer`. It reads and writes the same fields as the Inspector.
 - **JSON with converters, polymorphism or settings:** `NewtonsoftJsonSerializer`.
 - **Large saves:** a buffer-native serializer (System.Text.Json, MessagePack, MemoryPack, protobuf-net) or Newtonsoft,
-  which writes UTF-8 straight into the arena. On save these five cost the same; `UnityJsonSerializer` costs about
-  three times as much memory. Figures: [Performance](Performance.md).
+  which writes UTF-8 straight into the arena. `UnityJsonSerializer` leaves about twice the save in garbage;
+  Newtonsoft leaves less on saves but more on loads. Figures: [Performance](Performance.md).
 
 > [!IMPORTANT]
 > **Check that your shard's state survives the round trip.** The canonical shard keeps its id in a private
@@ -99,10 +99,21 @@ using Saesentsessis.Persistence.Serialization.Newtonsoft;
 
 var manager = new SaveManager(new NewtonsoftJsonSerializer(), layout);
 
-// Or with your own settings:
-var settings = new JsonSerializerSettings { Formatting = Formatting.Indented };
+// Or with your own settings, starting from the package's defaults:
+var settings = NewtonsoftJsonSerializer.CreateDefaultSettings();
+settings.Formatting = Formatting.Indented;
 var custom = new NewtonsoftJsonSerializer(settings);
 ```
+
+- **Defaults when you pass no settings** (`CreateDefaultSettings()` returns a fresh copy of them): Newtonsoft's own,
+  except
+  - `ObjectCreationHandling.Replace`: a list the shard already holds (filled by a field initializer or its
+    constructor) is replaced by the loaded one. With Newtonsoft's default `Auto` the loaded items are appended to it,
+    so such a list grows on every load.
+  - `DateParseHandling.None`: a string that looks like a date stays a string in members typed `object` or `JToken`.
+
+  `MaxDepth` stays at Newtonsoft's 64. Settings you pass are used as given, so start them from
+  `CreateDefaultSettings()` (not `new JsonSerializerSettings()`) unless you want Newtonsoft's behaviour.
 
 - **Unity's member rules by default.** Unless the settings already have a `ContractResolver`, it uses
   `UnitySerializationContractResolver`: public instance fields and private `[SerializeField]` fields, base classes

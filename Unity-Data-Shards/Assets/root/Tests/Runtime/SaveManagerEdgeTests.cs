@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text.RegularExpressions;
 using System.Threading;
 using NUnit.Framework;
@@ -662,6 +663,7 @@ namespace Saesentsessis.Persistence.Tests
 
 			await manager.SaveAsync(Slot, shards);
 			var writes = storage.WriteCounts[Slot];
+			var deletes = storage.DeleteCount;
 
 			manager.Dispose();
 
@@ -681,7 +683,7 @@ namespace Saesentsessis.Persistence.Tests
 
 			Assert.AreEqual(4, refused, "A disposed manager must say so, not fail somewhere inside a released chain.");
 			Assert.AreEqual(writes, storage.WriteCounts[Slot]);
-			Assert.AreEqual(0, storage.DeleteCount);
+			Assert.AreEqual(deletes, storage.DeleteCount, "nothing deleted after the dispose");
 			Assert.IsTrue(storage.Data.ContainsKey(Slot), "A refused delete must leave the slot alone.");
 		});
 
@@ -785,13 +787,22 @@ namespace Saesentsessis.Persistence.Tests
 			await manager.SaveAsync(Slot, shards);
 			await manager.SaveAsync(Slot, shards);
 
-			// A layout that cannot say what it holds is assumed to hold nothing: safe, only slower.
-			foreach (var pair in storage.WriteCounts)
+			// A layout that cannot say what it holds is assumed to hold nothing: safe, only slower. Counted
+			// per shard: each rewrite goes to its next generation's key (copy-on-write).
+			var writesPerFile = storage.WriteCounts
+				.GroupBy(pair => WithoutGeneration(pair.Key))
+				.ToDictionary(group => group.Key, group => group.Sum(pair => pair.Value));
+
+			foreach (var pair in writesPerFile)
 				Assert.AreEqual(2, pair.Value, $"'{pair.Key}' must be rewritten by the second save although nothing was dirty.");
 
-			Assert.AreEqual(4, storage.WriteCounts.Count, "Three shard files and the envelope.");
+			Assert.AreEqual(4, writesPerFile.Count, "Three shard files and the envelope.");
 			Assert.AreEqual(3, (await manager.LoadAsync(Slot)).Count);
 		});
+
+		/// <summary>A multi-file key without its <c>-&lt;8 hex&gt;</c> generation suffix.</summary>
+		private static string WithoutGeneration(string key)
+			=> key.Length > 9 && key[key.Length - 9] == '-' ? key.Substring(0, key.Length - 9) : key;
 
 		#endregion
 	}

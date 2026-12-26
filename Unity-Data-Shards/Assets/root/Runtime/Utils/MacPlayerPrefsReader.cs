@@ -1,78 +1,86 @@
 #if UNITY_STANDALONE_OSX || UNITY_EDITOR_OSX
 using System;
 using System.Buffers;
-using System.IO;
 using UnityEngine;
 
 namespace Saesentsessis.Persistence.Utils
 {
-	/// <summary>
-	/// Enumerates PlayerPrefs keys from the <c>NSUserDefaults</c> property list Unity writes on
-	/// macOS, under <c>~/Library/Preferences</c>.
-	/// </summary>
+	/// <summary>Lists PlayerPrefs keys on macOS, which keeps them in the user's preferences.</summary>
 	/// <remarks>
 	/// <para>
-	/// Path resolution only — <see cref="PlistKeyReader"/> does the parsing, and lives outside the
-	/// platform gate so it can be tested somewhere other than a Mac.
+	/// Asks macOS, not the property list under <c>~/Library/Preferences</c>: a background process writes that file, and
+	/// a key was in it only 4 to 5 seconds after <c>PlayerPrefs.Save()</c> (measured on macOS 15).
 	/// </para>
 	/// <para>
-	/// <b>The file name is probed rather than derived.</b> Sources disagree between
-	/// <c>unity.&lt;company&gt;.&lt;product&gt;.plist</c> and a bundle-identifier name, and the
-	/// answer has moved across Unity versions. A wrong guess fails as "no saves exist", which is
-	/// indistinguishable from the truth, so every known shape is tried and the first that exists
-	/// wins.
+	/// Unity's documentation and other sources disagree about the domain's name, and a wrong one looks like "no saves
+	/// exist". So all known names are tried, and a domain counts only if PlayerPrefs has the key that was found in it.
 	/// </para>
 	/// </remarks>
 	internal sealed class MacPlayerPrefsReader : IPlayerPrefsReader
 	{
-		private readonly string[] _candidates;
+		private const int StackCharacters = 256;
+
+		private readonly string[] _domains =
+		{
+			// The first one is what a 6000.3 player uses
+			$"com.{Application.companyName}.{Application.productName}",
+			Application.identifier,
+			$"unity.{Application.companyName}.{Application.productName}"
+		};
 
 		private PrefsKeyBuffer _buffer;
 
-		public MacPlayerPrefsReader()
-		{
-			var home = PrefsKeyBuffer.HomeDirectory();
-
-			if (string.IsNullOrEmpty(home))
-			{
-				_candidates = Array.Empty<string>();
-				return;
-			}
-
-			var preferences = Path.Combine(home, "Library", "Preferences");
-
-			_candidates = new[]
-			{
-				Path.Combine(preferences, $"unity.{Application.companyName}.{Application.productName}.plist"),
-				Path.Combine(preferences, $"com.{Application.companyName}.{Application.productName}.plist"),
-				Path.Combine(preferences, $"{Application.identifier}.plist")
-			};
-		}
-
 		public ReadOnlySpan<string> EnumerateKeys(string postfix)
 		{
-			_buffer.Reset(_buffer.Storage);
-
-			for (var i = 0; i < _candidates.Length; i++)
+			foreach (string domain in _domains)
 			{
-				var bytes = PrefsKeyBuffer.TryReadFile(_candidates[i], out var length);
+				_buffer.Reset(_buffer.Storage);
 
-				if (bytes == null)
+				if (string.IsNullOrEmpty(domain))
+					continue;
+
+				IntPtr keys = CorePreferences.CopyKeys(domain);
+
+				if (keys == IntPtr.Zero)
 					continue;
 
 				try
 				{
-					PlistKeyReader.Read(new ReadOnlySpan<byte>(bytes, 0, length), postfix, ref _buffer);
+					AddMatches(keys, postfix);
 				}
 				finally
 				{
-					ArrayPool<byte>.Shared.Return(bytes);
+					CorePreferences.Release(keys);
 				}
 
-				return _buffer.Keys;
+				if (_buffer.Keys.Length > 0 && PlayerPrefs.HasKey(_buffer.Keys[0] + postfix))
+					return _buffer.Keys;
 			}
 
+			_buffer.Reset(_buffer.Storage);
+
 			return ReadOnlySpan<string>.Empty;
+		}
+
+		private void AddMatches(IntPtr keys, string postfix)
+		{
+			Span<char> stack = stackalloc char[StackCharacters];
+			int count = CorePreferences.CountOf(keys);
+
+			for (int i = 0; i < count; i++)
+			{
+				IntPtr key = CorePreferences.KeyAt(keys, i);
+				int length = CorePreferences.LengthOf(key);
+				char[] rented = length > StackCharacters ? ArrayPool<char>.Shared.Rent(length) : null;
+				Span<char> characters = (rented ?? stack)[..length];
+				CorePreferences.CopyCharacters(key, characters);
+
+				if (length > postfix.Length && characters.EndsWith(postfix))
+					_buffer.Add(characters[..^postfix.Length]);
+
+				if (rented != null)
+					ArrayPool<char>.Shared.Return(rented);
+			}
 		}
 
 		public void Dispose()

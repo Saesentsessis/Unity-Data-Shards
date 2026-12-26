@@ -31,13 +31,23 @@ namespace Saesentsessis.Persistence
 		/// </summary>
 		public readonly int KeyCount;
 
-		public SaveSlotInfo(string slot, long totalBytes, long modifiedUtcTicks, int keyCount)
+		/// <summary>
+		/// Size of the live save's metadata file (<c>slot/meta</c>) as stored, or -1 when the slot has none.
+		/// Read it with <see cref="SaveSlotBrowser.ReadMetadataAsync"/>.
+		/// </summary>
+		public readonly long MetadataBytes;
+
+		public SaveSlotInfo(string slot, long totalBytes, long modifiedUtcTicks, int keyCount, long metadataBytes = -1)
 		{
 			Slot = slot;
 			TotalBytes = totalBytes;
 			ModifiedUtcTicks = modifiedUtcTicks;
 			KeyCount = keyCount;
+			MetadataBytes = metadataBytes;
 		}
+
+		/// <summary>Whether the live save has a metadata file.</summary>
+		public bool HasMetadata => MetadataBytes >= 0;
 
 		/// <summary>True when at least one of the slot's keys reported a usable write time.</summary>
 		public bool HasModifiedTime => UtcTicks.IsValid(ModifiedUtcTicks);
@@ -101,8 +111,11 @@ namespace Saesentsessis.Persistence
 		/// <summary>The envelope's xxHash3-64 checksum, as stored.</summary>
 		public readonly ulong Checksum;
 
+		/// <summary>Length of the metadata file the save was written with; 0 when it has none.</summary>
+		public readonly int MetadataLength;
+
 		public SaveSlotHeader(SaveSlotStatus status, int formatVersion = 0, long timestampUtc = 0,
-			int typeCount = 0, int recordCount = 0, ulong checksum = 0)
+			int typeCount = 0, int recordCount = 0, ulong checksum = 0, int metadataLength = 0)
 		{
 			Status = status;
 			FormatVersion = formatVersion;
@@ -110,6 +123,7 @@ namespace Saesentsessis.Persistence
 			TypeCount = typeCount;
 			RecordCount = recordCount;
 			Checksum = checksum;
+			MetadataLength = metadataLength;
 		}
 
 		/// <summary>True when the envelope carried a timestamp that can be read as a date.</summary>

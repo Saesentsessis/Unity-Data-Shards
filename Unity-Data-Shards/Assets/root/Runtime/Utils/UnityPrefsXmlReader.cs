@@ -11,8 +11,8 @@ namespace Saesentsessis.Persistence.Utils
 	/// </summary>
 	/// <remarks>
 	/// <para>
-	/// Not platform-gated, for the same reason as <see cref="PlistKeyReader"/> — the format has no
-	/// Linux dependency, and gating it would put it beyond reach of anyone not building on Linux.
+	/// Not platform-gated: the format has no Linux dependency, and gating it would put it beyond
+	/// reach of anyone not building on Linux.
 	/// </para>
 	/// <para>
 	/// <b>Scans the raw UTF-8, never decoding the file.</b> That matters far more here than the

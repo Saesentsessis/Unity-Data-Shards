@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Threading;
 using Saesentsessis.Persistence.Buffers;
 using Saesentsessis.Persistence.Core;
+using Saesentsessis.Persistence.Threading;
 using Unity.Collections;
 #if PERSISTENCE_HAS_UNITASK
 using TaskType = Cysharp.Threading.Tasks.UniTask;
@@ -31,7 +32,8 @@ namespace Saesentsessis.Persistence.Storage
 	/// takes a second pair, which then stays in the pool. Peak memory is therefore two buffers of the
 	/// largest transformed value per write that was in flight at once.
 	/// </remarks>
-	public sealed class TransformStorage : IStorage, IListableStorage
+	public sealed class TransformStorage : IStorage, IListableStorage, IMovableStorage, ICleanableStorage,
+		ISynchronousStorage
 	{
 		private readonly IStorage _inner;
 		private readonly IStorageTransform[] _transforms;
@@ -41,6 +43,10 @@ namespace Saesentsessis.Persistence.Storage
 		// own; finished pairs come back here. Locked because a write can finish on a pool thread.
 		private readonly Stack<BufferPair> _pairs = new();
 		private bool _isDisposed;
+
+		// One transform instance runs one call at a time (IStorageTransform promises it), but two slots' operations may
+		// meet here, one of them on the thread pool.
+		private readonly object _chainLock = new();
 
 		/// <summary>
 		/// Wraps <paramref name="inner"/> in a transform chain that this storage owns.
@@ -94,10 +100,28 @@ namespace Saesentsessis.Persistence.Storage
 			inner?.Dispose();
 		}
 
+		/// <inheritdoc />
+		/// <remarks>When the wrapped storage's do: the chain itself always runs synchronously.</remarks>
+		public bool SupportsSynchronous => StorageKeyOperations.AsSynchronous(_inner) != null;
+
+		/// <inheritdoc />
+		/// <remarks>When the wrapped storage's can: the chain then runs on the thread pool as well.</remarks>
+		public bool CanRunOffMainThread
+			=> StorageKeyOperations.AsSynchronous(_inner) is { CanRunOffMainThread: true };
+
 		public async StorageReadTask TryReadAsync(string key, Allocator allocator, CancellationToken cancellation = default)
 		{
 			if (_transforms.Length == 0)
 				return await _inner.TryReadAsync(key, allocator, cancellation);
+
+			// Compressing or encrypting a large save takes milliseconds, so the chain goes to the thread pool with the
+			// file it belongs to wherever the inner storage can follow it there.
+			PatientStorage background = PatientStorage.Over(_inner, cancellation);
+
+			if (background != null)
+				return await PersistenceTask.RunOnThreadPool(
+					static state => state.storage.ReadThrough(state.background, state.key, state.allocator),
+					(storage: this, background, key, allocator));
 
 			var inner = await _inner.TryReadAsync(key, Allocator.Persistent, cancellation);
 
@@ -105,11 +129,11 @@ namespace Saesentsessis.Persistence.Storage
 				return StorageReadResult.NotFound;
 
 			// Synchronous from here on, so the pair is back in the pool before anything else runs.
-			var pair = RentPair();
+			BufferPair pair = RentPair();
 
 			try
 			{
-				return new StorageReadResult(ReverseChain(inner.Data, allocator, pair));
+				return new StorageReadResult(ReverseChain(inner.Data, allocator, pair), inner.RecoveredFromCrash);
 			}
 			finally
 			{
@@ -126,9 +150,19 @@ namespace Saesentsessis.Persistence.Storage
 				return;
 			}
 
+			PatientStorage background = PatientStorage.Over(_inner, cancellation);
+
+			if (background != null)
+			{
+				await PersistenceTask.RunOnThreadPool(
+					static state => state.storage.WriteThrough(state.background, state.key, state.data),
+					(storage: this, background, key, data));
+				return;
+			}
+
 			// `transformed` lives in the rented pair, which this write keeps until the inner write has
 			// completed: the IStorage lifetime contract. Another write meanwhile rents its own pair.
-			var pair = RentPair();
+			BufferPair pair = RentPair();
 
 			try
 			{
@@ -163,8 +197,189 @@ namespace Saesentsessis.Persistence.Storage
 				"so this chain cannot enumerate its keys.");
 		}
 
+		/// <inheritdoc />
+		/// <remarks>
+		/// Moves the stored bytes as they are, compressed and encrypted: the chain never runs. Through the
+		/// wrapped storage's own move when it has one, by reading and writing its bytes otherwise.
+		/// </remarks>
+		public BoolTask MoveAsync(string source, string destination, CancellationToken cancellation = default)
+		{
+			StorageKeyOperations.ThrowIfInvalid(this, source, destination);
+
+			return _inner is IMovableStorage movable
+				? movable.MoveAsync(source, destination, cancellation)
+				: StorageKeyOperations.MoveByCopyAsync(_inner, source, destination, cancellation);
+		}
+
+		/// <inheritdoc />
+		/// <remarks>Copies the stored bytes as they are, like <see cref="MoveAsync"/>.</remarks>
+		public BoolTask CopyAsync(string source, string destination, CancellationToken cancellation = default)
+		{
+			StorageKeyOperations.ThrowIfInvalid(this, source, destination);
+
+			return _inner is IMovableStorage movable
+				? movable.CopyAsync(source, destination, cancellation)
+				: StorageKeyOperations.CopyByReadAsync(_inner, source, destination, cancellation);
+		}
+
+		/// <inheritdoc />
+		/// <remarks>
+		/// The chain runs on <paramref name="data"/> once, as for <see cref="WriteAsync"/>; the previous value
+		/// moves as stored, like <see cref="MoveAsync"/>.
+		/// </remarks>
+		public BoolTask WriteKeepingPreviousAsync(string key, NativeArray<byte> data, string previousKey,
+			CancellationToken cancellation = default)
+		{
+			StorageKeyOperations.ThrowIfInvalid(this, key, previousKey);
+
+			return TransformKeepingPreviousAsync(key, data, previousKey, cancellation);
+		}
+
+		private async BoolTask TransformKeepingPreviousAsync(string key, NativeArray<byte> data, string previousKey,
+			CancellationToken cancellation)
+		{
+			if (_transforms.Length == 0)
+				return await KeepAndWriteInnerAsync(key, data, previousKey, cancellation);
+
+			PatientStorage background = PatientStorage.Over(_inner, cancellation);
+
+			if (background != null)
+				return await PersistenceTask.RunOnThreadPool(
+					static state => state.storage.WriteThrough(state.background, state.key, state.data,
+						state.previousKey),
+					(storage: this, background, key, data, previousKey));
+
+			BufferPair pair = RentPair();
+
+			try
+			{
+				var transformed = ApplyChain(data, pair);
+				return await KeepAndWriteInnerAsync(key, transformed, previousKey, cancellation);
+			}
+			finally
+			{
+				ReturnPair(pair);
+			}
+		}
+
+		private BoolTask KeepAndWriteInnerAsync(string key, NativeArray<byte> data, string previousKey, CancellationToken cancellation)
+			=> _inner is IMovableStorage movable
+				? movable.WriteKeepingPreviousAsync(key, data, previousKey, cancellation)
+				: StorageKeyOperations.WriteAfterCopyAsync(_inner, key, data, previousKey, cancellation);
+
+		/// <inheritdoc />
+		/// <remarks>The wrapped storage's leftovers; 0 when it leaves none (it isn't an <see cref="ICleanableStorage"/>).</remarks>
+		public IntTask DeleteLeftoversAsync(CancellationToken cancellation = default)
+			=> StorageKeyOperations.DeleteLeftoversAsync(_inner, cancellation);
+
 		public BoolTask ExistsAsync(string key, CancellationToken cancellation = default)
 			=> _inner.ExistsAsync(key, cancellation);
+
+		#region Synchronous
+
+		/// <inheritdoc />
+		public StorageReadResult TryRead(string key, Allocator allocator)
+		{
+			ISynchronousStorage inner = RequireSynchronousInner();
+
+			return _transforms.Length == 0 ? inner.TryRead(key, allocator) : ReadThrough(inner, key, allocator);
+		}
+
+		private StorageReadResult ReadThrough(ISynchronousStorage inner, string key, Allocator allocator)
+		{
+			StorageReadResult read = inner.TryRead(key, Allocator.Persistent);
+
+			if (read.Found == false)
+				return StorageReadResult.NotFound;
+
+			BufferPair pair = RentPair();
+
+			try
+			{
+				return new StorageReadResult(ReverseChain(read.Data, allocator, pair), read.RecoveredFromCrash);
+			}
+			finally
+			{
+				ReturnPair(pair);
+				read.Data.Dispose();
+			}
+		}
+
+		/// <inheritdoc />
+		public void Write(string key, NativeArray<byte> data)
+		{
+			ISynchronousStorage inner = RequireSynchronousInner();
+
+			if (_transforms.Length == 0)
+			{
+				inner.Write(key, data);
+				return;
+			}
+
+			WriteThrough(inner, key, data);
+		}
+
+		private void WriteThrough(ISynchronousStorage inner, string key, NativeArray<byte> data)
+		{
+			BufferPair pair = RentPair();
+
+			try
+			{
+				inner.Write(key, ApplyChain(data, pair));
+			}
+			finally
+			{
+				ReturnPair(pair);
+			}
+		}
+
+		/// <inheritdoc />
+		/// <remarks>The chain runs on <paramref name="data"/> once; the previous value moves as stored.</remarks>
+		public bool WriteKeepingPrevious(string key, NativeArray<byte> data, string previousKey)
+		{
+			StorageKeyOperations.ThrowIfInvalid(this, key, previousKey);
+			ISynchronousStorage inner = RequireSynchronousInner();
+
+			return _transforms.Length == 0
+				? inner.WriteKeepingPrevious(key, data, previousKey)
+				: WriteThrough(inner, key, data, previousKey);
+		}
+
+		private bool WriteThrough(ISynchronousStorage inner, string key, NativeArray<byte> data, string previousKey)
+		{
+			BufferPair pair = RentPair();
+
+			try
+			{
+				return inner.WriteKeepingPrevious(key, ApplyChain(data, pair), previousKey);
+			}
+			finally
+			{
+				ReturnPair(pair);
+			}
+		}
+
+		/// <inheritdoc />
+		/// <remarks>Moves the stored bytes as they are: the chain never runs.</remarks>
+		public bool Move(string source, string destination)
+		{
+			StorageKeyOperations.ThrowIfInvalid(this, source, destination);
+			return RequireSynchronousInner().Move(source, destination);
+		}
+
+		/// <inheritdoc />
+		public void Delete(string key) => RequireSynchronousInner().Delete(key);
+
+		/// <inheritdoc />
+		public int Populate(IList<StorageKeyInfo> destination) => RequireSynchronousInner().Populate(destination);
+
+		// Never [Conditional]: calling the synchronous members over a storage without them is caller input.
+		private ISynchronousStorage RequireSynchronousInner()
+			=> StorageKeyOperations.AsSynchronous(_inner) ?? throw new NotSupportedException(
+				$"[TransformStorage] The wrapped {_inner.GetType().Name} has no synchronous operations here, so this " +
+				"chain has none either.");
+
+		#endregion
 
 		public TaskType DeleteAsync(string key, CancellationToken cancellation = default)
 			=> _inner.DeleteAsync(key, cancellation);
@@ -239,8 +454,9 @@ namespace Saesentsessis.Persistence.Storage
 			{
 				dst = pair.Alternate(dst, src.Length);
 				dst.Clear();
-				
-				transform.Apply(src, dst);
+
+				lock (_chainLock)
+					transform.Apply(src, dst);
 
 				if (src.Length > 0 && dst.WrittenLength == 0)
 					throw new InvalidOperationException(
@@ -261,7 +477,10 @@ namespace Saesentsessis.Persistence.Storage
 			{
 				dst = pair.Alternate(dst, src.Length);
 				dst.Clear();
-				_transforms[i].Reverse(src, dst);
+
+				lock (_chainLock)
+					_transforms[i].Reverse(src, dst);
+
 				src = dst.AsArray().AsReadOnlySpan();
 			}
 

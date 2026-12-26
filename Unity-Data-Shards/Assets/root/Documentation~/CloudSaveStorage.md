@@ -6,6 +6,12 @@ Class: `CloudSaveStorage` (namespace `Saesentsessis.Persistence.Storage.CloudSav
 A storage that keeps each key as a player file in Unity Gaming Services (UGS) **Cloud Save**, through its Files API.
 Any layout works on top of it, so a save goes to the cloud with the same `SaveManager` code as a local one.
 
+> [!IMPORTANT]
+> **Use [`SingleFileSaveLayout`](SingleFileSaveLayout.md) with this storage.** A single-file slot is one Cloud Save file
+> and one request per save or load, whatever its shard count. [`MultiFileSaveLayout`](MultiFileSaveLayout.md) spends one
+> of the player's 200 files per shard in every slot and one request per changed shard, so it runs into the file limit
+> (see [Quotas](#quotas)) and multiplies the requests. Keep multi-file for local storage.
+
 ## Overview
 
 `CloudSaveStorage` lives in its own assembly, `Saesentsessis.Persistence.CloudSave`. That assembly compiles only when
@@ -32,8 +38,10 @@ await manager.SaveAsync("slot-1", store);
 - **You initialize UGS and sign in.** The storage never touches authentication, so the sign-in method and the
   services' lifetime stay yours. Every call throws `InvalidOperationException` while the player isn't signed in.
 - **`/` in keys is remapped.** Cloud Save doesn't allow `/` in a file name, and
-  [`MultiFileSaveLayout`](MultiFileSaveLayout.md) writes `slot/<hex>` keys. The storage replaces `/` with a reserved
-  character (`.` by default) on the way out and back on the way in. **Slot names must not contain the reserved
+  [`MultiFileSaveLayout`](MultiFileSaveLayout.md) writes `slot/<hex>-<generation>` keys. The storage replaces `/` with a
+  reserved character (`.` by default) on the way out and back on the way in. Unity's SDK reference lists only letters,
+  digits, `-` and `_` as valid in a file name, but the service accepts `.`: checked live on 2026-12-10 with Cloud Save
+  3.4.1, together with a multi-file save and load through this storage. **Slot names must not contain the reserved
   character**: a key that already contains it throws `ArgumentException`. With the default, `slot.1` is refused;
   `slot-1` is fine.
 - **Writes don't copy the save.** The upload reads the buffer the layout produced through an `UnmanagedMemoryStream`.
@@ -93,6 +101,18 @@ To send fewer bytes, put a compression transform in front of the storage with [`
 var storage = new TransformStorage(new CloudSaveStorage(), new DeflateTransform());
 ```
 
+## Kept versions
+
+Cloud Save can't rename a file, so [slot versions](SlotVersions.md) are copies, and each one is a file:
+
+- **Keeping the previous save doubles that save's traffic.** With `SingleFileSaveLayout`, a keeping save downloads the
+  previous save and uploads it again under `slot.old` before uploading the new one. Keep versions on manual saves or at
+  intervals, not on every autosave.
+- **Each version is one of the player's 200 files.** A single-file slot with `old` and N backups uses N + 2. With
+  `MultiFileSaveLayout` a version also keeps every shard file that changed after it.
+- The time of `old` in a listing costs one download per slot and session (the listing reports no modification times).
+- A save with a [metadata file](SlotMetadata.md) uses one more file, and so does each of its versions.
+
 ## Listing slots
 
 `CloudSaveStorage` implements `IListableStorage`, so a [`SaveSlotBrowser`](SaveSlotBrowser.md) can list the player's
@@ -104,8 +124,9 @@ cloud saves. One request returns every file with its size; nothing is downloaded
 - **Modification times are 0.** Cloud Save reports one, but this version doesn't read it yet.
 
 > [!NOTE]
-> The package's tests don't cover `CloudSaveStorage`: they would need a UGS project and a signed-in player. Try a
-> save, a load and a listing against your own project before you ship.
+> The package's automated tests don't cover `CloudSaveStorage`: they would need a UGS project and a signed-in player.
+> It was checked by hand against a live project (2026-12-10: file names with `.`, `_` and `-`; a single-file and a
+> multi-file save, load and delete). Try a save, a load and a listing against your own project before you ship.
 
 ## Configuring it in the Inspector
 

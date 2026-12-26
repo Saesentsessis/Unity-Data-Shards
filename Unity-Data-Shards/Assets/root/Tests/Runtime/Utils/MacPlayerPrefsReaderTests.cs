@@ -1,21 +1,14 @@
 #if UNITY_EDITOR_OSX || UNITY_STANDALONE_OSX
-using System;
-using System.IO;
 using NUnit.Framework;
 using Saesentsessis.Persistence.Utils;
 using UnityEngine;
 
 namespace Saesentsessis.Persistence.Tests
 {
-	/// <summary>
-	/// The macOS reader against a real <c>NSUserDefaults</c> store.
-	/// </summary>
+	/// <summary>The macOS reader against the real preferences of the user.</summary>
 	/// <remarks>
-	/// The plist <i>format</i> is covered by <c>PrefsParserTests</c>, which runs everywhere because
-	/// <see cref="PlistKeyReader"/> is deliberately not platform-gated. What is left for this file
-	/// is the half that can only be answered on a Mac: whether the file the reader opens is the one
-	/// Unity writes. The name is probed across three candidates precisely because published sources
-	/// disagree on it, so the round trip below is the only evidence the probe lands.
+	/// Only a Mac can tell whether the domain that the reader asks for is the one Unity writes, and whether a change is
+	/// visible at once: the file of the preferences is several seconds behind.
 	/// </remarks>
 	public class MacPlayerPrefsReaderTests
 	{
@@ -28,44 +21,34 @@ namespace Saesentsessis.Persistence.Tests
 		}
 
 		[Test]
-		public void ResolvesToAPreferencesFileThatExists()
+		public void EnumerateKeys_AfterEveryChange_IsUpToDate()
 		{
-			// Named separately from the round trip so a failure says *which* half broke: a missing
-			// plist means the path rule is wrong, whereas a present plist that yields no keys means
-			// the parser or the filter is.
-			PlayerPrefs.SetString("uds-probe" + Postfix, "eA==");
-			PlayerPrefs.Save();
+			using var reader = new MacPlayerPrefsReader();
+			string longName = new('x', 300);
+			string[] names = { "uds-first", "uds-Збереження", longName };
 
 			try
 			{
-				var directory = Path.Combine(
-					Environment.GetEnvironmentVariable("HOME") ?? string.Empty, "Library", "Preferences");
-
-				Assert.IsTrue(Directory.Exists(directory), $"No preferences directory at '{directory}'.");
-
-				var candidates = new[]
+				for (int i = 0; i < names.Length; i++)
 				{
-					Path.Combine(directory, $"unity.{Application.companyName}.{Application.productName}.plist"),
-					Path.Combine(directory, $"com.{Application.companyName}.{Application.productName}.plist"),
-					Path.Combine(directory, $"{Application.identifier}.plist")
-				};
+					PlayerPrefs.SetString(names[i] + Postfix, "eA==");
+					PlayerPrefs.Save();
+					CollectionAssert.AreEquivalent(names[..(i + 1)], reader.EnumerateKeys(Postfix).ToArray());
+				}
 
-				var matched = Array.FindIndex(candidates, File.Exists);
-
-				Assert.GreaterOrEqual(matched, 0,
-					"None of the probed plist names exist after PlayerPrefs wrote a key. Unity's naming has " +
-					"changed and MacPlayerPrefsReader's candidate list needs the new shape:\n  " +
-					string.Join("\n  ", candidates));
-
-				// Not an assertion — a note in the log, so the name that actually works on this
-				// version is recorded rather than rediscovered.
-				Debug.Log($"[MacPlayerPrefsReaderTests] PlayerPrefs resolved to '{candidates[matched]}'.");
+				PlayerPrefs.DeleteKey(names[0] + Postfix);
+				PlayerPrefs.Save();
+				CollectionAssert.AreEquivalent(names[1..], reader.EnumerateKeys(Postfix).ToArray());
 			}
 			finally
 			{
-				PlayerPrefs.DeleteKey("uds-probe" + Postfix);
+				foreach (string name in names)
+					PlayerPrefs.DeleteKey(name + Postfix);
+
 				PlayerPrefs.Save();
 			}
+
+			Assert.AreEqual(0, reader.EnumerateKeys(Postfix).Length);
 		}
 
 		[Test]

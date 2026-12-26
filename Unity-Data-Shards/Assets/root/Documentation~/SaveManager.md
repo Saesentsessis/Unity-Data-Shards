@@ -63,13 +63,25 @@ decide what it becomes on the medium (a file name, a PlayerPrefs key, a cloud fi
 | `SaveAsync(slot, shards, cancellation)`                                  | Serializes the shards that need writing and commits them to the slot. Clears the dirty flags of the shards it wrote, once the write succeeded.              |
 | `LoadAsync(slot, cancellation)`                                          | Reads the slot, migrates old blobs and returns the shards as an `IReadOnlyList<IDataShard>`, in the order they were saved. Every loaded shard starts clean. |
 | `LoadAsStoreAsync(slot, cancellation)`                                   | Extension: `LoadAsync` wrapped in a new [ShardStore](ShardStore.md).                                                                                        |
+| `TryLoadAsync(slot, cancellation)`, `TryLoadVersionAsync(slot, version, cancellation)` | `LoadAsync` / `LoadVersionAsync` for a load that may fail: returns a `LoadResult` with the shards or the reason instead of throwing. See [Loading without exceptions](#loading-without-exceptions). |
+| `TryLoadAsStoreAsync(slot, cancellation)`                                | Extension: `TryLoadAsync` whose `Shards` is a `ShardStore` when it loaded; get it with `result.Shards.AsShardStore()`.                                      |
 | `ExistsAsync(slot, cancellation)`                                        | Whether the slot holds a save.                                                                                                                              |
 | `DeleteAsync(slot, cancellation)`                                        | Deletes the slot and drops what the manager cached for it. Deleting a missing slot does nothing.                                                            |
+| `SaveAsync(slot, shards, SaveOptions, cancellation)`                      | `SaveAsync` with options: a [metadata file](SlotMetadata.md) for the save, and keeping the previous save as a [version](SlotVersions.md). Returns a `SaveResult` (`KeptPrevious`, `MetadataSaved`); nothing after the commit fails the save. |
+| `ReadMetadataAsync(slot, version, verify, cancellation)`                 | Reads a save's [metadata file](SlotMetadata.md), checked against the save by default. `SupportsMetadata` says whether the layout stores them. |
+| `LoadVersionAsync`, `ListVersionsAsync`, `CopyToVersionAsync`, `CopyVersionAsync`, `RenameVersionAsync`, `RestoreVersionAsync`, `DeleteVersionAsync` | Kept versions of a slot: see [Slot Versions](SlotVersions.md). Throw `NotSupportedException` when the layout has none (`SupportsVersions`). |
+| `TrySaveImmediately(slot, shards, options, out result)`                   | Saves before returning, on the calling thread; false when the slot or a file is in use. See [Saving immediately](#saving-immediately). `SupportsImmediateSave` says whether the layout and storage can. |
+| `DeleteLeftoversAsync(cancellation)`                                     | Deletes the files crashed or failed saves and deletes left behind; returns how many. See [Leftovers](#leftovers). |
 | `ImportAsync(pipeline, slot, overwrite, cancellation)`                   | Extension: runs a [ShardImportPipeline](ShardImportPipeline.md) and saves its shards into the slot, unless the slot already holds a save.                   |
 | `Dispose()`                                                              | Releases the manager and the whole chain under it. Deferred while operations are in flight (see [Disposing](#disposing)).                                   |
 
 `AsShardStore()` (an extension on `IReadOnlyList<IDataShard>`) wraps any shard list in a `ShardStore`, and returns
 the list itself when it already is one.
+
+Every member that takes a slot throws `ArgumentNullException` for a null or empty one, and `ArgumentException` for a
+name the layout can't store (`ISaveLayout.ValidateSlot`): a last segment, after a `/`, that is a
+[version name](SlotVersions.md#version-names), or for `MultiFileSaveLayout` a shard file's. For names players type,
+use [`SlotName`](SlotName.md).
 
 ### SaveManagerBuilder
 
@@ -141,23 +153,77 @@ payload. The arena is freed when the save returns. Details: [Technical Deep Dive
   version, even when the class with that name no longer exists;
 - a blob with a newer version than the class throws (an older build can't read what a newer one wrote).
 
-The result is a new set of shard instances every time. To query it by id, wrap it with `AsShardStore()` or call
-`LoadAsStoreAsync`. Keep using the loaded store for later saves: saving the same store instance is what lets the
-manager reuse its cached envelope.
+The result is a new set of shard instances every time. To query it by id, call `LoadAsStoreAsync`. Keep using the
+loaded store for later saves: saving the same store instance is what lets the manager reuse its cached envelope.
+
+**Incremental saves need the same list.** A shard is clean relative to the slot that loaded or saved it, so the
+manager skips clean shards only when you save the list it last loaded into, or saved from, that slot.
+`LoadAsStoreAsync` counts (the store takes the list's place). Any other list is written whole:
+- shards loaded from another slot;
+- a version from `LoadVersionAsync`;
+- a list you wrapped yourself (`AsShardStore()`, `new ShardStore(...)`). After that first save, the list is the
+  slot's and later saves are incremental again.
+
+Only [`MultiFileSaveLayout`](MultiFileSaveLayout.md) writes changed shards alone; with single-file every save is
+whole anyway.
 
 | Failure                                                 | Exception                                                |
 |---------------------------------------------------------|----------------------------------------------------------|
 | Null serializer or layout (constructor)                 | `ArgumentNullException`                                  |
 | Null or empty slot (every call)                         | `ArgumentNullException`                                  |
 | The manager was disposed (every call)                   | `ObjectDisposedException`                                |
-| The slot holds no save                                  | `InvalidOperationException` ("No save found for slot …") |
+| The slot holds no save                                  | `SaveNotFoundException` (an `InvalidOperationException`) |
 | Checksum mismatch, truncated data, a missing shard file | `SaveCorruptedException`, with a `Reason`                |
 | A stored type that can't be resolved                    | `InvalidOperationException`                              |
 | A stored type that doesn't implement `IDataShard`       | `SecurityException`                                      |
-| A blob newer than the class's `[ShardSchema]` version   | `InvalidOperationException`                              |
+| A blob newer than the class's `[ShardSchema]` version   | `SaveCorruptedException`, `UnsupportedVersion`           |
 | The token was cancelled                                 | `OperationCanceledException`                             |
 
-Use `ExistsAsync` first when a missing slot is normal (a first launch, say).
+### Loading without exceptions
+
+`TryLoadAsync` is the same load, returning a `LoadResult`. Its `Status` says how the load ended, so a missing slot on a
+first launch needs no `ExistsAsync` before it (one storage request less, which counts with a cloud storage):
+
+```csharp
+LoadResult result = await manager.TryLoadAsStoreAsync("slot-1");
+
+switch (result.Status)
+{
+    case LoadStatus.Loaded:
+        StartGame(result.Shards.AsShardStore());
+        break;
+    case LoadStatus.NotFound:
+        StartNewGame();
+        break;
+    case LoadStatus.Corrupted:
+        OfferBackups();                  // see Slot Versions
+        break;
+    case LoadStatus.UnsupportedVersion:
+        ShowUpdateTheGame();             // the save is fine: don't overwrite it
+        break;
+    default:
+        ShowError(result.Exception);     // don't overwrite it either
+        break;
+}
+```
+
+| `Status`                | What happened                                                                                                    |
+|-------------------------|------------------------------------------------------------------------------------------------------------------|
+| `NotFound`              | The slot, or the version, holds no save.                                                                         |
+| `Loaded`                | `Shards` holds the save.                                                                                         |
+| `Corrupted`             | The save is damaged, or it is encrypted and the key is wrong.                                                    |
+| `UnsupportedVersion`    | The save's format, or a shard's schema, is one this build doesn't read. Usually a newer version of the game wrote it. |
+| `StorageFailed`         | The storage couldn't be read (a file in use, no connection). The save may be fine; trying again may work.        |
+| `DeserializationFailed` | The save passed its checks, but a stored type is missing from this build, or the serializer or a migration threw. A newer build that added a shard class ends here too. |
+
+- `Exception` is what `LoadAsync` would have thrown (null when loaded); `ThrowIfFailed()` throws it.
+- `WasMigrated` is true when any shard went through a [migration](Migrations.md). The file keeps the old data until the
+  next save.
+- `RecoveredFromCrash` is true when a crash interrupted the last write and this is the save from before it, so the
+  player may have lost some progress. Only [`FileStorage`](FileStorage.md#crash-safe-writes) reports it, alone or under
+  a `TransformStorage`.
+- Wrong calls still throw: a refused slot name, a disposed manager, an operation on a slot in use (integrity checks),
+  a layout without versions. So does cancelling the token (`OperationCanceledException`).
 
 ## Threading
 
@@ -216,6 +282,72 @@ public sealed class SaveService : MonoBehaviour
 
 Disposing the manager doesn't dispose the shards; a [ShardStore](ShardStore.md) does that for shards that implement
 `IDisposable`.
+
+## Saving immediately
+
+`TrySaveImmediately(slot, shards, options, out result)` does what `SaveAsync` does before it returns: the shards are
+serialized on the calling thread and the layout writes through its storage's synchronous members. It is for the
+moments no later frame is guaranteed. On Android the update loop stops once `OnApplicationPause(true)` returns, so an
+asynchronous save started there finishes only when the app comes back, and not at all if the OS ends it in the
+background (measured on a Xiaomi 15C: the file was written 13 s later, after the resume).
+
+```csharp
+void OnApplicationPause(bool paused)
+{
+    if (paused == false)
+        return;
+
+    // False: another save is running, and waiting for it here could never end. Start an asynchronous save
+    // instead; it finishes when the app comes back (or the running one already covers this state).
+    if (manager.SupportsImmediateSave == false || manager.TrySaveImmediately("autosave", store, default, out _) == false)
+        _ = manager.SaveAsync("autosave", store);
+}
+```
+
+- **Same result as `SaveAsync`:** the same keys and bytes, versions (`SaveOptions.KeepPreviousAs`), the metadata file,
+  dirty flags and crash safety (the envelope is still the commit point).
+- **Returns false, leaving the save as it was, when it would overlap another operation**, which may need this thread
+  to finish, so waiting for it could never end:
+  - under `ENABLE_PERSISTENCE_SAFE_CONCURRENCY`: when another operation holds the slot or one of its files (a file lock
+    held by a write on a pool thread is waited for up to 100 ms);
+  - without it: when **any** other operation of this manager is in flight, any slot. The slot and file locks don't
+    exist in such a player, so this is the only check.
+
+  `MultiFileSaveLayout` may leave new shard files of a refused save behind; nothing names them, and a later save or
+  `DeleteLeftoversAsync` removes them.
+- **Where it works (`SupportsImmediateSave`):** both shipped layouts over `FileStorage` (not on WebGL, where a file is
+  stored only once an asynchronous IndexedDB sync completes), `PlayerPrefsStorage` (main thread only) and a
+  `TransformStorage` over either. Not over Cloud Save. Otherwise it throws `NotSupportedException`.
+- **Cost:** the calling thread does all the work; keep the save small where the thread has a deadline (Android gives
+  pausing little time). A slot's first save per manager also lists the storage and reads every version's envelope;
+  an earlier save in the session (or loading the slot) pays that instead. `MultiFileSaveLayout` writes one file per
+  changed shard, each flushed to the disk, and deletes the files the *previous* commit replaced rather than this
+  one's, so each save deletes at most one commit's worth.
+- Capabilities: `ISynchronousSaveLayout` (layouts) and `ISynchronousStorage` (storages); a storage that can't take its
+  lock in time throws `StorageBusyException`.
+
+## Leftovers
+
+A crash can leave files that nothing reads and that only the next write or delete of the same key removes:
+`FileStorage`'s `.tmp` and stale `.bak` files, and `MultiFileSaveLayout`'s shard files that no envelope names (the new
+files of a save that crashed before its commit, or the replaced ones of a save that crashed after it). A slot saved
+again cleans its own; a slot or a key never touched again keeps them. `DeleteLeftoversAsync()` removes them, for the
+game to call when it suits (at startup, or from a settings menu); nothing calls it for you.
+
+- **The storage's first** (`ICleanableStorage`; see [FileStorage](FileStorage.md#leftovers)), **then each slot's**
+  (`ICleanableSaveLayout`): every slot with shard files is listed again, its envelope and every kept version's are read,
+  and each shard file none of them names is deleted. A slot with an envelope that is there but can't be read is left
+  alone. `SingleFileSaveLayout` has nothing of its own.
+- **Each slot is cleaned like any other operation on it,** never at the same time as one, so a save in flight keeps
+  the files it hasn't committed yet.
+- **Cost:** one walk of the save folder, then, with `MultiFileSaveLayout`, one listing per slot with shard files plus a
+  read of its envelopes (records only). Over Cloud Save each listing and read is a request.
+- Returns 0 when the layout has no clean-up (a custom layout that doesn't implement `ICleanableSaveLayout`).
+
+> [!IMPORTANT]
+> Without `ENABLE_PERSISTENCE_SAFE_CONCURRENCY` nothing keeps the clean-up apart from operations in flight: it throws
+> `InvalidOperationException` while this manager has one, and must not overlap a save started meanwhile, through this
+> manager or any other storage over the same folder.
 
 ## Migrations
 

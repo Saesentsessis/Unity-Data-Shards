@@ -1,0 +1,30 @@
+{
+    "name": "Saesentsessis.Persistence.Samples.Autosave.Editor",
+    "rootNamespace": "Saesentsessis.Persistence.Samples.Autosave.Editor",
+    "references": [
+        "Saesentsessis.Persistence.Runtime",
+        "Saesentsessis.Persistence.Samples.Autosave",
+        "Saesentsessis.Collections",
+        "Unity.Collections",
+        "Unity.Mathematics"
+    ],
+    "includePlatforms": [
+        "Editor"
+    ],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": false,
+    "defineConstraints": [
+        "PERSISTENCE_HAS_COLLECTIONS_SPECIALIZED"
+    ],
+    "versionDefines": [
+        {
+            "name": "com.saesentsessis.unity-collections-specialized",
+            "expression": "0.4.0",
+            "define": "PERSISTENCE_HAS_COLLECTIONS_SPECIALIZED"
+        }
+    ],
+    "noEngineReferences": false
+}

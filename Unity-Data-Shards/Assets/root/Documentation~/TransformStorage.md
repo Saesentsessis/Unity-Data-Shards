@@ -39,6 +39,9 @@ var manager = new SaveManager(new UnityJsonSerializer(), new SingleFileSaveLayou
 - **Listing, `ExistsAsync` and `DeleteAsync` go straight to the inner storage.** The chain changes values, never
   keys. Sizes in a listing are the bytes at rest (compressed, encrypted). If the inner storage can't list,
   `PopulateAsync` throws `NotSupportedException`.
+- **The chain runs where the file does.** Over `FileStorage`, transforming and reading or writing are one trip to the
+  thread pool, so compressing a large save doesn't stall a frame. Over a storage that stays on the main thread
+  (PlayerPrefs, Cloud Save, WebGL), the chain does too.
 - **No transforms means no work.** With an empty chain every call goes straight through.
 
 > [!IMPORTANT]
@@ -84,6 +87,10 @@ Constructor parameters, and the same settings on `TransformStorageDescriptor`:
 | `WriteAsync(key, data, ct)`                   | Applies the chain and writes the result to the inner storage.                        |
 | `ExistsAsync(key, ct)`, `DeleteAsync(key, ct)` | Forwarded to the inner storage.                                                     |
 | `PopulateAsync(destination, ct)`              | Forwarded when the inner storage implements `IListableStorage`; otherwise throws.    |
+| `MoveAsync`, `CopyAsync`                      | `IMovableStorage`: move or copy the stored bytes as they are, without running the chain; through the inner storage's own move when it has one, by reading and writing its bytes otherwise. |
+| `WriteKeepingPreviousAsync(key, data, previousKey, ct)` | Applies the chain once, then keeps the previous stored bytes as they are (see [Slot Versions](SlotVersions.md)). |
+| `TryRead`, `Write`, `WriteKeepingPrevious`, `Move`, `Delete`, `Populate` | `ISynchronousStorage`, when the inner storage's synchronous members work (`SupportsSynchronous`): the chain runs on the calling thread. Otherwise they throw `NotSupportedException`. |
+| `CanRunOffMainThread`                         | Whether the inner storage's does. The chain then also runs on the thread pool; each transform still runs one call at a time. |
 | `Dispose()`                                   | Frees the buffers, disposes the transforms and the inner storage.                    |
 
 ## Shipped transforms

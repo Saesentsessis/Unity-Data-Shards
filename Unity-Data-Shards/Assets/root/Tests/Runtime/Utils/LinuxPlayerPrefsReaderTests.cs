@@ -11,7 +11,7 @@ namespace Saesentsessis.Persistence.Tests
 	/// The Linux reader against a real Unity preferences file.
 	/// </summary>
 	/// <remarks>
-	/// The XML <i>format</i> is covered by <c>PrefsParserTests</c>, which runs everywhere because
+	/// The XML <i>format</i> is covered by <see cref="UnityPrefsXmlReaderTests"/>, which runs everywhere because
 	/// <see cref="UnityPrefsXmlReader"/> is deliberately not platform-gated. What is left here is
 	/// the part that needs a Linux box: that <c>~/.config/unity3d/&lt;company&gt;/&lt;product&gt;</c>
 	/// — or the <c>XDG_CONFIG_HOME</c> equivalent — is where Unity actually put the file.
