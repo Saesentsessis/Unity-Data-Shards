@@ -18,6 +18,10 @@ once (`[InitializeOnLoad]`) and edits the project's `Packages/manifest.json` to:
 The version bump is one-directional: the installer never downgrades a package
 that is already present at a newer version (see `ShouldUpdateVersion`).
 
+The installer's own tests aren't in the exported package: they don't compile in a
+project without the Unity Test Framework, and Unity doesn't run the installer while
+there are compile errors.
+
 ## Installation
 
 1. Download `Unity-Data-Shards-Installer.unitypackage` from the latest
