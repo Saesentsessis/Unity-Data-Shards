@@ -8,7 +8,9 @@
 └────────────────────────────────────────────────────────────────────────────┘
 */
 using System.IO;
+using System.Linq;
 using NUnit.Framework;
+using Saesentsessis.Persistence.Installer.SimpleJSON;
 using UnityEngine;
 
 namespace Saesentsessis.Persistence.Installer.Tests
@@ -65,6 +67,36 @@ namespace Saesentsessis.Persistence.Installer.Tests
                 // Assert
                 var modifiedManifest = File.ReadAllText(fileCopy);
                 Assert.AreEqual(correctManifest, modifiedManifest, $"Modified manifest from {file} does not match the correct manifest.");
+            }
+        }
+
+        // SCOPES stands for all scopes of this installer. Two registries with the same scope are an error for Unity, which then loads no packages at all
+        [TestCase("{'name':'OpenUPM','url':'https://package.openupm.com','scopes':[SCOPES]}", null, TestName = "RegistryWithAnotherName_IsUsed")]
+        [TestCase("{'name':'My mirror','url':'https://npm.example.com','scopes':[SCOPES]}", null, TestName = "ScopesOfAnotherRegistry_AreKept")]
+        [TestCase("{'name':'OpenUPM','url':'https://package.openupm.com/','scopes':['com.other']}",
+            "{'name':'OpenUPM','url':'https://package.openupm.com/','scopes':['com.other',SCOPES]}", TestName = "MissingScopes_AreAddedToOpenUpm")]
+        [TestCase("{'name':'Other','url':'https://npm.example.com','scopes':['com.other']}",
+            "{'name':'Other','url':'https://npm.example.com','scopes':['com.other']},{'name':'package.openupm.com','url':'https://package.openupm.com','scopes':[SCOPES]}",
+            TestName = "OtherRegistry_IsKept")]
+        public void ExistingRegistries(string registries, string expected)
+        {
+            var path = Path.Combine(FilesCopyRoot, "existing_registries.json");
+            File.WriteAllText(path, "{\"dependencies\":{\"com.unity.ugui\":\"1.0.0\"},\"scopedRegistries\":[" + ToJson(registries) + "]}");
+
+            // The second time changes nothing
+            for (var i = 0; i < 2; i++)
+            {
+                Installer.AddScopedRegistryIfNeeded(path);
+
+                var manifest = JSONNode.Parse(File.ReadAllText(path));
+                Assert.AreEqual("[" + ToJson(expected ?? registries) + "]", manifest[Installer.ScopedRegistries].ToString());
+                Assert.AreEqual(Installer.Version, manifest[Installer.Dependencies][Installer.PackageId].Value);
+                Assert.AreEqual("1.0.0", manifest[Installer.Dependencies]["com.unity.ugui"].Value);
+            }
+
+            static string ToJson(string text)
+            {
+                return text.Replace("SCOPES", string.Join(",", Installer.PackageIds.Select(id => $"'{id}'"))).Replace('\'', '"');
             }
         }
     }

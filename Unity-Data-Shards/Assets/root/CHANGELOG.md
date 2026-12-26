@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **The `.unitypackage` installer did nothing in projects without the Unity Test Framework.** It contained its own tests, which don't compile there, and Unity doesn't run the installer while there are compile errors. The tests are no longer exported. If an earlier installer left compile errors in your project, delete the folder `Assets/Unity Data Shards Installer` before you import the new one: importing doesn't remove the old tests.
+- **The installer could stop Unity from loading any package.** In a project that already had OpenUPM under another name, such as `OpenUPM` in the README's manual steps, it added a second registry with the same scope. It now finds OpenUPM by its URL, and never adds a scope that a registry in the manifest already has. If this happened to you, delete the second registry from `Packages/manifest.json`.
+
 ## [0.8.0] - 2026-12-26
 
 ### Changed
